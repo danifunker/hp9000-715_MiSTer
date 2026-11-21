@@ -23,6 +23,10 @@ big-endian words (the simulator's +eeprom=).
               [--manufacturing 0xB1] [--fastboot 1]
   mkeeprom.py tohex ee.bin ee.hex        (and fromhex ee.hex ee.bin)
   mkeeprom.py show ee.bin                 the flag bytes
+  mkeeprom.py setmac IN.eep OUT.eep 08:00:09:12:34:56
+                                          a copy of an image with another LAN
+                                          station address (EE 0x16B4; the ROM
+                                          keeps no checksum over it)
 """
 import argparse, sys
 
@@ -88,6 +92,7 @@ def main():
     p = sub.add_parser('tohex'); p.add_argument('bin'); p.add_argument('hex')
     p = sub.add_parser('fromhex'); p.add_argument('hex'); p.add_argument('bin')
     p = sub.add_parser('show'); p.add_argument('file')
+    p = sub.add_parser('setmac'); p.add_argument('inp'); p.add_argument('out'); p.add_argument('mac')
     a = ap.parse_args()
     if a.cmd == 'bootstrap':
         mac = bytes(int(x, 16) for x in a.mac.split(':'))
@@ -101,6 +106,16 @@ def main():
         open(a.hex, 'w').write(to_hex(open(a.bin, 'rb').read()))
     elif a.cmd == 'fromhex':
         open(a.bin, 'wb').write(from_hex(open(a.hex).read()))
+    elif a.cmd == 'setmac':
+        mac = bytes(int(x, 16) for x in a.mac.replace('-', ':').split(':'))
+        if len(mac) != 6 or mac[0] & 1:
+            sys.exit('setmac: six bytes, and the first must be even (not a group address)')
+        b = bytearray(open(a.inp, 'rb').read())
+        if len(b) != SIZE:
+            sys.exit('setmac: %s is not an %d-byte EEPROM image' % (a.inp, SIZE))
+        b[0x16B4:0x16BA] = mac
+        open(a.out, 'wb').write(b)
+        show(b)
     else:
         d = open(a.file, 'rb').read()
         if a.file.endswith('.hex'):

@@ -28,7 +28,7 @@ freshly paged-in text (a no-execute fetch filled the I-cache, `68ec0f6`,
 cpu-requests #8); `release/` = build 15, release notes in the root README.
 **Artist is built** (`rtl/artist/artist.sv`, `docs/design/artist.md`):
 VRAM in DDR3 at 0x3300_0000; the PDC draws its boot console on it, and with
-a graphics-console EEPROM (`tools/eeprom/hp715_gfx.eep`) **HP-UX 10.20 boots
+a graphics-console EEPROM (now the default, `tools/eeprom/hp715_default.eep`) **HP-UX 10.20 boots
 on the board to CDE** (root logs in through `board.sh key`; keyboard in
 scan-code set 3, mouse). HP-UX's X server analysed in `docs/review/09`;
 **build 21 (2026-10-09) draws CDE right on the board**: proportional text,
