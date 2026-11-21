@@ -21,6 +21,9 @@ int main(int argc, char** argv) {
 	Vcputest_top* top = new Vcputest_top;
 	std::string tail;
 	unsigned long long cyc = 0, retired = 0, traps = 0, traced = 0, fp_stall = 0;
+	// the same address retired twice in a row with no interruption between: a delay slot run
+	// twice (the fetch unit kept a refetch of it as the slot, 2026-11-20)
+	unsigned long long dups = 0; unsigned last_pc = 1; bool last_ok = false;
 	top->clk = 0; top->rst_n = 0;
 	for (; cyc < max_cycles; cyc++) {
 		top->rst_n = cyc > 4;
@@ -41,6 +44,10 @@ int main(int argc, char** argv) {
 		if (top->dbg_fp_stall) fp_stall++;
 		if (top->dbg_retire) {
 			retired++;
+			if (last_ok && top->dbg_iaoq_f == last_pc) {
+				if (dups++ < 3) fprintf(stderr, "%10llu DUPLICATE retire of %08x %08x\n", cyc, top->dbg_iaoq_f, top->dbg_insn);
+			}
+			last_pc = top->dbg_iaoq_f; last_ok = true;
 			if (traced < trace) {
 				fprintf(stderr, "%10llu %08x %08x%s\n", cyc, top->dbg_iaoq_f, top->dbg_insn,
 				        top->dbg_nullified ? " (nullified)" : "");
@@ -48,7 +55,7 @@ int main(int argc, char** argv) {
 			}
 		}
 		if (top->dbg_trap) {
-			traps++;
+			traps++; last_ok = false;
 			if (traced < trace) fprintf(stderr, "%10llu TRAP %u\n", cyc, top->dbg_trap_vec);
 		}
 		top->clk = 0; top->eval();
@@ -56,6 +63,8 @@ int main(int argc, char** argv) {
 	fflush(log);
 	fprintf(stderr, "cputest: %llu cycles, %llu instructions retired, %llu interruptions, %llu FP stall cycles%s\n",
 	        cyc, retired, traps, fp_stall, cyc >= max_cycles ? " -- CYCLE LIMIT" : "");
+	// last line (tests/run-cputest.sh fails the suite on it)
+	if (dups) fprintf(stderr, "cputest: %llu DUPLICATE RETIRES (an instruction run twice in a row)\n", dups);
 	if (logpath) fclose(log);
 	delete top;
 	return cyc >= max_cycles ? 1 : 0;

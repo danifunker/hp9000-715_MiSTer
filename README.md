@@ -22,7 +22,7 @@ Copy the files from [`release/`](release/):
 
 | file | copy to |
 |---|---|
-| `HP9K715_20261018.rbf` | `/media/fat/_Unstable/` (or `_Computer/`) |
+| `HP9K715_20261121.rbf` | `/media/fat/_Unstable/` (or `_Computer/`) |
 | `boot0.rom` | `/media/fat/games/HP9K715/` |
 | `hp715.eep` | `/media/fat/games/HP9K715/` (optional, see below) |
 | `MiSTer` | `/media/fat/MiSTer`, replacing the one there (optional, see below) |
@@ -117,6 +117,14 @@ HP-UX 11i's has.
 - So far the core has been tested on one MiSTer (a SuperStation One).
 
 ## Changes
+
+**2026-11-21 (build 66)**
+- A much faster CPU and floating point at the same 64 MHz clock: under HP-UX
+  10.20 Dhrystone goes from 81,000 to 110,000 loops a second, Whetstone from
+  15 to 36 MWIPS and the UnixBench index from 5.0 to 5.9. HP-UX 10.20 boots
+  about 15 seconds sooner.
+- This build has been tested with HP-UX 10.20 only; build 65
+  (`HP9K715_20261018.rbf`) is still in `release/` if HP-UX 11i misbehaves.
 
 **2026-10-18 (build 65)**
 - A new menu layout with submenus, Apply and reset, Load ROM and a

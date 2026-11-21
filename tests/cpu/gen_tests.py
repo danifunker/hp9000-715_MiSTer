@@ -13,6 +13,7 @@ rejects is dropped, so the condition tables can be generous.
 """
 import json
 import os
+import re
 import random
 import subprocess
 import sys
@@ -1118,6 +1119,24 @@ def gen_fp_common(rng, name, edge):
                       ["\tfstws\t%fr0, 8(%r9)", "\tstw\t%r0, 12(%r9)", "\tldo\t16(%r9), %r9"]
             g.ins.append({"a": a, "b": b, "kind": k, "off": off})
         g.finish()
+    if edge:
+        # ---- single compares with something else in the registers' other halves
+        # (2026-11-19, cpu-requests #11: the FPU compared all 64 bits of a register
+        # whose left half held the single, so equal singles compared unequal unless
+        # the right halves happened to be equal too -- every vector above loads
+        # zeroes there). The doubleword load puts the single in the left half and
+        # a random word in the right one.
+        for c in ("=", "<", "<=", ">", "!=", "<>"):
+            g = FpGroup(suite, "fcmp,sgl,%s.halves" % c, edge)
+            for v in range(6):
+                a = f2w(rand_normal_double(rng, -20, 20))
+                b = a if v < 3 else f2w(rand_normal_double(rng, -20, 20))
+                la, lb = rng.getrandbits(32), rng.getrandbits(32)
+                g.vector(0, a << 32 | la, b << 32 | lb, 0x5A5A5A5A5A5A5A5A,
+                         ["\tfcmp,sgl,%s\t%%fr4L, %%fr5L" % c, "\tftest",
+                          "\tfcpy,dbl\t%fr4, %fr6"],          # nullified by ftest when C
+                         False, {"a": a, "b": b, "lo": la})
+            g.finish()
     return suite
 
 
@@ -1544,19 +1563,130 @@ def gen_perf(rng):
     # afterwards every line of the cache is dirty, and the kernels after it would pay a write-back per miss
     kernels.append(("st-stride32", 4096, li(3, 0x00140000) + ["\tldi\t4095, %r5", "1:", "\tstw\t%r5, 0(%r3)", "\tldo\t32(%r3), %r3",
                     "\taddib,>=\t-1, %r5, 1b", "\tnop"]))
+    # ---- 2026-11-19: FP kernels and what an OS does (cpu-timing.md 10). A kernel may
+    # carry `pre` lines (run from the ROM before the timed runs: constants, tables)
+    # and its own code address; "@TPL@" in its code is the template's label (for
+    # addresses inside the RAM copy, r13 = the copy's base).
+    FPD = 0x001E0000                              # the FP kernels' constants
+    def dconst(off, x):
+        w = d2w(x)
+        return li(14, w >> 32) + ["\tstw\t%%r14, %d(%%r13)" % off] + li(14, w & 0xFFFFFFFF) + ["\tstw\t%%r14, %d(%%r13)" % (off + 4)]
+    fp_pre = li(13, FPD) + dconst(0, 1.0) + dconst(8, 1.0000001) + dconst(16, 3.0) + dconst(24, 2.0) + \
+             dconst(32, 0.499975) + dconst(40, -1.0) + dconst(48, 0.0) + dconst(56, 1234567.0) + \
+             li(14, 123456) + ["\tstw\t%r14, 64(%r13)"]
+    def fpk(name, iters, loop, init=(), pre=()):
+        ld = li(3, FPD) + ["\tfldd\t0(%r3), %fr4", "\tfldd\t8(%r3), %fr5", "\tfldd\t16(%r3), %fr6", "\tfldd\t24(%r3), %fr7",
+                           "\tfldd\t0(%r3), %fr8", "\tfldd\t0(%r3), %fr9", "\tfldd\t0(%r3), %fr10", "\tfldd\t0(%r3), %fr11"]
+        kernels.append((name, iters, ld + list(init) + ["\tldi\t%d, %%r5" % (iters - 1), "1:"] + loop +
+                        ["\taddib,>=\t-1, %r5, 1b", "\tnop"], fp_pre + list(pre), None))
+    # dependent chains: every operation needs the previous result (the latency)
+    fpk("fadd-dep", 1024, ["\tfadd,dbl\t%fr4, %fr8, %fr8"] * 8)
+    fpk("fmpy-dep", 1024, ["\tfmpy,dbl\t%fr5, %fr8, %fr8"] * 8)
+    # independent operations: nothing waits for a result (the issue rate)
+    fpk("fadd-indep", 1024, ["\tfadd,dbl\t%%fr4, %%fr5, %%fr%d" % (8 + i % 4) for i in range(8)])
+    fpk("fmpy-indep", 1024, ["\tfmpy,dbl\t%%fr4, %%fr5, %%fr%d" % (8 + i % 4) for i in range(8)])
+    fpk("fadd-sgl-dep", 1024, ["\tfadd,sgl\t%fr4L, %fr8L, %fr8L"] * 8, ["\tfcnvff,dbl,sgl\t%fr4, %fr4L", "\tfcnvff,dbl,sgl\t%fr8, %fr8L"])
+    fpk("fdiv-dbl", 256, ["\tfdiv,dbl\t%fr4, %fr6, %fr8", "\tfdiv,dbl\t%fr5, %fr6, %fr9"])
+    fpk("fdiv-sgl", 256, ["\tfdiv,sgl\t%fr4L, %fr6L, %fr8L", "\tfdiv,sgl\t%fr5L, %fr6L, %fr9L"],
+        ["\tfcnvff,dbl,sgl\t%fr4, %fr4L", "\tfcnvff,dbl,sgl\t%fr5, %fr5L", "\tfcnvff,dbl,sgl\t%fr6, %fr6L"])
+    fpk("fsqrt-dbl", 256, ["\tfsqrt,dbl\t%fr7, %fr8", "\tfsqrt,dbl\t%fr6, %fr9"])
+    # int -> double -> int, through memory as compiled code does it
+    fpk("fcnv", 1024, ["\tfldw\t64(%r3), %fr8L", "\tfcnvxf,sgl,dbl\t%fr8L, %fr9", "\tfadd,dbl\t%fr9, %fr4, %fr9",
+                       "\tfcnvfxt,dbl,sgl\t%fr9, %fr10L", "\tfstw\t%fr10L, 72(%r3)", "\tldw\t72(%r3), %r6"])
+    # compare and branch: fcmp, ftest, the nullified instruction
+    fpk("fcmp-ftest", 1024, ["\tfcmp,dbl,<\t%fr4, %fr5", "\tftest", "\taddi\t1, %r6, %r6", "\tfcmp,dbl,>\t%fr4, %fr5", "\tftest", "\taddi\t1, %r6, %r6"])
+    # y[i] += a * x[i] over 1024 doubles (cached): load, multiply, add, store
+    fpk("daxpy-1k", 1024, ["\tfldd,ma\t8(%r21), %fr8", "\tfldd\t0(%r22), %fr9", "\tfmpy,dbl\t%fr5, %fr8, %fr8",
+                           "\tfadd,dbl\t%fr8, %fr9, %fr9", "\tfstd,ma\t%fr9, 8(%r22)"], li(21, 0x001A0000) + li(22, 0x001B0000),
+        li(13, 0x001A0000) + li(15, 0x001B0000) + li(14, d2w(1.0000001) >> 32) + li(16, d2w(1.0000001) & 0xFFFFFFFF) +
+        ["\tldi\t1024, %r17", "5:", "\tstw\t%r14, 0(%r13)", "\tstw\t%r16, 4(%r13)", "\tstw\t%r14, 0(%r15)", "\tstw\t%r16, 4(%r15)",
+         "\tldo\t8(%r13), %r13", "\tldo\t8(%r15), %r15", "\taddib,>\t-1, %r17, 5b", "\tnop"])
+    # Horner's rule, 8 terms: the shape of libm's polynomials
+    fpk("poly-horner", 512, ["\tfcpy,dbl\t%fr4, %fr8"] + ["\tfmpy,dbl\t%fr8, %fr5, %fr8", "\tfadd,dbl\t%fr8, %fr4, %fr8"] * 8)
+    # the same with the multiply-add pair instruction, as HP's libm uses it
+    fpk("poly-fmpyadd", 512, ["\tfmpyadd,dbl\t%fr4, %fr5, %fr9, %fr10, %fr8"] * 4 + ["\tfmpysub,dbl\t%fr4, %fr5, %fr9, %fr10, %fr11"] * 4)
+    # Whetstone's pa() as HP C compiled it (ubench, `pa` at 0x5f08): 6 rounds of 15 operations and a divide
+    pa_loop = ["\tfadd,dbl\t%fr11, %fr8, %fr24", "\tfsub,dbl\t%fr24, %fr6, %fr26", "\tfmpy,dbl\t%fr7, %fr26, %fr9",
+               "\tfadd,dbl\t%fr9, %fr10, %fr22", "\tfmpy,dbl\t%fr9, %fr5, %fr11", "\tfsub,dbl\t%fr22, %fr8, %fr25",
+               "\tfadd,dbl\t%fr6, %fr25, %fr24", "\tfmpy,dbl\t%fr7, %fr24, %fr10", "\tfsub,dbl\t%fr9, %fr10, %fr23",
+               "\tfadd,dbl\t%fr10, %fr11, %fr22", "\tfadd,dbl\t%fr8, %fr23, %fr25", "\tfadd,dbl\t%fr6, %fr25, %fr24",
+               "\tfmpy,dbl\t%fr7, %fr24, %fr8", "\tfadd,dbl\t%fr8, %fr22, %fr11", "\tfadd,dbl\t%fr6, %fr11, %fr23",
+               "\tfdiv,dbl\t%fr23, %fr4, %fr6"]
+    kernels.append(("whet-pa", 256 * 6, li(3, FPD) + ["\tldi\t255, %r5", "9:",
+                    "\tfldd\t0(%r3), %fr9", "\tfldd\t40(%r3), %fr10", "\tfldd\t40(%r3), %fr8", "\tfldd\t40(%r3), %fr6",
+                    "\tfldd\t24(%r3), %fr4", "\tfldd\t32(%r3), %fr7", "\tfldd\t32(%r3), %fr5",
+                    "\tldi\t-6, %r23", "\tfadd,dbl\t%fr9, %fr10, %fr11", "1:"] + pa_loop +
+                    ["\taddib,<,n\t1, %r23, 1b", "\tfadd,dbl\t%fr9, %fr10, %fr11",
+                     "\tfstd\t%fr9, 80(%r3)", "\tfstd\t%fr10, 88(%r3)", "\tfstd\t%fr8, 96(%r3)", "\tfstd\t%fr6, 104(%r3)",
+                     "\taddib,>=\t-1, %r5, 9b", "\tnop"], fp_pre, None))
+    # ---- integer: what HP-UX does
+    # call and return: bl / bv r0(rp), four calls a round
+    kernels.append(("call-ret", 4096, ["\tcopy\t%rp, %r20", "\tldi\t1023, %r5", "1:"] + ["\tbl\t8f, %rp", "\taddi\t1, %r6, %r6"] * 4 +
+                    ["\taddib,>=\t-1, %r5, 1b", "\tnop", "\tb\t7f", "\tcopy\t%r20, %rp", "8:", "\tbv\t%r0(%rp)", "\taddi\t1, %r7, %r7", "7:"], (), None))
+    # the interruption exit: Q off, the IIA queues and IPSW written, RFI
+    kernels.append(("rfi-loop", 1024, ["\tldo\t(6f - @TPL@)(%r13), %r20", "\tldo\t4(%r20), %r21", "\tldi\t8, %r22", "\tldi\t1023, %r5", "1:",
+                    "\trsm\t8, %r0", "\tmtctl\t%r0, %cr17", "\tmtctl\t%r0, %cr17", "\tmtctl\t%r20, %cr18", "\tmtctl\t%r21, %cr18",
+                    "\tmtctl\t%r22, %cr22", "\trfi", "\tnop", "6:", "\taddib,>=\t-1, %r5, 1b", "\tnop"], (), None))
+    # TLB misses served by the hardware walker: 96 pages in turn through a 64-entry TLB
+    WPD, WVA, WPA, WN = 0x001F0000, 0x40001000, 0x00101000, 96
+    walk_pre = ["\tmtsp\t%r0, %sr1", "\trsm\t6, %r0"] + li(13, 0x03FF0000) + [diag("MTCPU", x=13, dr=0)] + \
+               li(15, 0x40) + li(14, 0x7F000000) + ["\tldi\t64, %r16", "4:", diag("MTCPU", x=15, dr=8), "\tidtlba\t%r0, (%sr1, %r14)",
+                "\tldo\t0x1000(%r14), %r14", "\tldo\t0x80(%r15), %r15", "\taddib,>\t-1, %r16, 4b", "\tnop"] + \
+               li(13, 0x2000) + [diag("MTCPU", x=13, dr=8)] + \
+               sum((li(13, WPD | (((WVA >> 12) + k) & 0xFF) << 4) + li(14, 1 << 31 | (((WVA + 0x1000 * k) >> 17) & 0x7FFF) << 16) +
+                    li(15, 1 << 31 | 0b0111100 << 20 | 1 << 28) + li(16, ((WPA >> 12) + k) << 5) +
+                    ["	stw	%r14, 0(%r13)", "	stw	%r15, 4(%r13)", "	stw	%r16, 8(%r13)", "	stw	%r0, 12(%r13)"]
+                    for k in range(WN)), []) +                li(13, WPD | 0xE0) + [diag("MTCPU", x=13, dr=24)] + li(13, 0x8) + [diag("MTCPU", x=13, dr=25)]
+    # (pages 32 apart share a cache index -- VA = PA mod 128 KB -- so each third of the
+    # pages reads another line, above the PDIR's own lines: the walk is all that misses)
+    kernels.append(("tlb-walk", 16 * WN, ["\tldi\t15, %r6", "\tssm\t2, %r0", "9:"] +
+                    sum((li(3, WVA + 0x1000 * 32 * j + 0x800 + 0x40 * j) + ["\tldi\t31, %r5", "1:",
+                         "\tldw\t0(%sr1, %r3), %r4", "\tldo\t0x1000(%r3), %r3", "\taddib,>=\t-1, %r5, 1b", "\tnop"]
+                         for j in range(WN // 32)), []) +
+                    ["\taddib,>=\t-1, %r6, 9b", "\tnop", "\trsm\t2, %r0"], walk_pre, None))
+    # a straight-line code stream of 64 KB: every line an I-cache miss on the first run
+    # conditional branches against the static rule: a forward one always taken, and one that
+    # alternates (taken, not taken) -- what a two-bit counter cannot learn
+    kernels.append(("br-fwd-taken", 4096, ["\tldi\t4095, %r5", "\tldi\t0, %r6", "1:", "\tcomib,=\t0, %r0, 2f", "\tnop",
+                    "\taddi\t1, %r6, %r6", "2:", "\taddib,>=\t-1, %r5, 1b", "\tnop"]))
+    kernels.append(("br-alternate", 4096, ["\tldi\t4095, %r5", "\tldi\t0, %r6", "1:", "\tbb,<\t%r5, 31, 2f", "\tnop",
+                    "\taddi\t1, %r6, %r6", "2:", "\taddib,>=\t-1, %r5, 1b", "\tnop"]))
+    # a branch to itself with the work in its delay slot (HP-UX's memory-clear loops): the fetch
+    # stream is branch, slot, branch, slot -- the slot must run once per iteration
+    kernels.append(("br-self-slot", 4096, li(3, 0x00150000) + ["	ldi	4095, %r5", "	ldi	0, %r6", "1:",
+                    "	addib,>=	-1, %r5, 1b", "	stws,ma	%r5, 4(%r3)", "	ldw	-4(%r3), %r6"]))
+    kernels.append(("code-64k", 16384, ["\t.rept\t16384", "\tadd\t%r4, %r5, %r4", "\t.endr"], (), 0x001C0000))
+    # K2 goes last (see above)
+    kernels.append(kernels.pop(5))
+    suite.setup = ["\tldi\t0xc0, %r1", "\tmtctl\t%r1, %cr10"]
     body, ins = [], []
-    for kidx, (name, iters, code) in enumerate(kernels):
+    for kidx, k in enumerate(kernels):
+        name, iters, code = k[0], k[1], k[2]
+        pre = list(k[3]) if len(k) > 3 else []
         lab = "Lperf_%d" % kidx
-        dest = 0x00180000 + 0x1000 * kidx            # the kernel's code page (above the data of K1/K2/K5, below K3's line)
+        dest = (k[4] if len(k) > 4 and k[4] else 0x00180000 + 0x1000 * kidx)   # the kernel's code page (above the data of K1/K2/K5, below K3's line)
+        code = [l.replace("@TPL@", lab + "_tpl") for l in code]
+        # PA 1.1 FP loads and stores take a 5-bit displacement: larger ones go through r1
+        fixed = []
+        for l in code:
+            m = re.match(r"	(f(?:ld|st)[dw])	(.*?)(-?\d+)\(%r(\d+)\)(.*)$", l)
+            if m and not -16 <= int(m.group(3)) <= 15:
+                fixed += ["	ldo	%s(%%r%s), %%r1" % (m.group(3), m.group(4)), "	%s	%s0(%%r1)%s" % (m.group(1), m.group(2), m.group(5))]
+            else:
+                fixed.append(l)
+        code = fixed
+        nlines = 2056 if dest == 0x001C0000 else 8
         tpl = ["\tb\t%s_skip" % lab, "\tnop", "\t.balign\t32", "%s_tpl:" % lab] + code + ["\tbv\t%r0(%r15)", "\tnop", "%s_end:" % lab, "%s_skip:" % lab]
-        b = tpl + ["\tldil\tL%%%s_tpl, %%r13" % lab, "\tldo\tR%%%s_tpl(%%r13), %%r13" % lab] + li(11, dest) + \
+        b = tpl + pre + ["\tldil\tL%%%s_tpl, %%r13" % lab, "\tldo\tR%%%s_tpl(%%r13), %%r13" % lab] + li(11, dest) + \
             ["\tldil\tL%%%s_end, %%r14" % lab, "\tldo\tR%%%s_end(%%r14), %%r14" % lab,
              "2:", "\tldw,ma\t4(%r13), %r3", "\tstw,ma\t%r3, 4(%r11)", "\tcomb,<<\t%r13, %r14, 2b", "\tnop"]
-        b += li(11, dest) + ["\tldi\t8, %r3", "3:", "\tfdc\t%r0(%r11)", "\tldo\t32(%r11), %r11", "\taddib,>\t-1, %r3, 3b", "\tnop", SYNC]
+        b += li(11, dest) + li(3, nlines) + ["3:", "\tfdc\t%r0(%r11)", "\tldo\t32(%r11), %r11", "\taddib,>\t-1, %r3, 3b", "\tnop", SYNC]
         for run in (0, 1):
             b += li(13, dest) + ["\tldil\tL%%%s_r%d, %%r15" % (lab, run), "\tldo\tR%%%s_r%d(%%r15), %%r15" % (lab, run),
                   "\tmfctl\t%cr16, %r17", "\tbv\t%r0(%r13)", "\tnop", "%s_r%d:" % (lab, run),
                   "\tmfctl\t%cr16, %r18", "\tsub\t%r18, %r17, %r18", "\tstw,ma\t%r18, 4(%r9)"]
+        if name == "tlb-walk":
+            b += li(13, 0x9) + [diag("MTCPU", x=13, dr=25)]
         b += li(11, iters) + ["\tstw,ma\t%r11, 4(%r9)"] + ["\tstw,ma\t%r0, 4(%r9)"] * (PERF_WORDS - 3)
         body += b; ins.append({"kernel": name, "iters": iters})
     suite.add("kernels", len(kernels), PERF_WORDS, body, ins)
@@ -2198,16 +2328,141 @@ def gen_tlbx(rng):
     return suite
 
 
+# ---------------------------------------------------------------------------
+# fpseq: random streams of FP instructions (2026-11-19, with the FPU that runs
+# operations from E and commits them in W, cpu-timing.md 10): operations whose
+# operands are the results just ahead of them, the pair instructions, loads
+# and stores between them, compare / test, divides, the unimplemented
+# exception and the trap 14 storm after it, and (the irq groups) an external
+# interrupt somewhere in the stream with the kernel-style return to the
+# interrupted instruction. Every vector dumps the status, fr4-fr11,
+# fr16-fr19, exception register 2, two counters and the scratch memory.
+# There is no model for a stream: the reference is the log of the release
+# core of 2026-10-18 (build 65, one FP operation at a time, issued at W),
+# tests/cpu/ref/core65/fpseq.log -- the two FPUs must agree word for word.
+# ---------------------------------------------------------------------------
+FPSEQ_WORDS = 40
+FPSEQ_AREA = 0x001E2000
+
+
+def gen_fpseq(rng):
+    suite = Suite("fpseq")
+    suite.setup = ["\tldi\t0xc0, %r1", "\tmtctl\t%r1, %cr10"]
+    DR = ["%%fr%d" % n for n in range(4, 12)]
+    SR = ["%%fr%d%s" % (n, h) for n in range(16, 20) for h in "LR"]
+    S4 = ["%%fr%d%s" % (n, h) for n in range(4, 12) for h in "LR"]
+
+    def one(calm, n_insn):
+        """The random stream of one vector."""
+        out = []
+        while len(out) < n_insn:
+            x = rng.random()
+            d = lambda: rng.choice(DR)
+            if x < 0.34:
+                out.append("\t%s,dbl\t%s, %s, %s" % (rng.choice(["fadd", "fsub", "fmpy", "fadd", "fsub"]), d(), d(), d()))
+            elif x < 0.42:
+                out.append("\t%s,sgl\t%s, %s, %s" % (rng.choice(["fadd", "fsub", "fmpy"]), rng.choice(SR + S4[:4]), rng.choice(SR), rng.choice(SR)))
+            elif x < 0.47:
+                out.append("\tfdiv,dbl\t%s, %s, %s" % (d(), d(), d()))
+            elif x < 0.49:
+                out.append("\tfdiv,sgl\t%s, %s, %s" % (rng.choice(SR), rng.choice(SR), rng.choice(SR)))
+            elif x < 0.52:
+                t = d()
+                out += ["\tfabs,dbl\t%s, %s" % (d(), t), "\tfsqrt,dbl\t%s, %s" % (t, d())]
+            elif x < 0.56:
+                out.append("\t%s,dbl\t%s, %s" % (rng.choice(["fcpy", "fabs"]), d(), d()))
+            elif x < 0.59:
+                out.append(rng.choice(["\tfcnvff,dbl,sgl\t%s, %s" % (d(), rng.choice(SR)), "\tfcnvff,sgl,dbl\t%s, %s" % (rng.choice(SR), d())]))
+            elif x < 0.62:
+                out.append(rng.choice(["\tfcnvxf,sgl,dbl\t%s, %s" % (rng.choice(SR), d()), "\tfcnvxf,dbl,dbl\t%s, %s" % (d(), d())]))
+            elif x < 0.65:
+                out.append(rng.choice(["\tfcnvfxt,dbl,sgl\t%s, %s" % (d(), rng.choice(SR)), "\tfcnvfx,dbl,dbl\t%s, %s" % (d(), d()),
+                                       "\tfcnvfxt,sgl,sgl\t%s, %s" % (rng.choice(SR), rng.choice(SR))]))
+            elif x < 0.72:
+                out.append("\t%s,dbl\t%s, %s, %s, %s, %s" % (rng.choice(["fmpyadd", "fmpysub"]), d(), d(), d(), d(), d()))
+            elif x < 0.75:
+                out.append("\t%s,sgl\t%s, %s, %s, %s, %s" % (rng.choice(["fmpyadd", "fmpysub"]), rng.choice(SR), rng.choice(SR),
+                                                            rng.choice(SR), rng.choice(SR), rng.choice(SR)))
+            elif x < 0.82:
+                c = rng.choice(["<", ">", "=", "<=", ">=", "<>", "!<", "!="])
+                out += ["\tfcmp,dbl,%s\t%s, %s" % (c, d(), d())] + (["\taddi\t3, %r7, %r7"] if rng.random() < 0.3 else []) + \
+                       ["\tftest", "\taddi\t1, %r6, %r6"]
+            elif x < 0.84:
+                out.append("\txmpyu\t%s, %s, %s" % (rng.choice(SR), rng.choice(SR), d()))
+            elif x < 0.89:
+                out.append(rng.choice(["\tfldd\t%d(%%r3), %s" % (rng.choice([-16, -8, 0, 8]), d()),
+                                       "\tfldw\t%d(%%r3), %s" % (rng.choice([-16, -12, -8, -4, 0, 4, 8, 12]), rng.choice(SR + S4)),
+                                       "\tfldd\t%d(%%r4), %s" % (rng.choice([-16, -8, 0, 8]), d())]))
+            elif x < 0.95:
+                out.append(rng.choice(["\tfstd\t%s, %d(%%r4)" % (d(), rng.choice([-16, -8, 0, 8])),
+                                       "\tfstw\t%s, %d(%%r4)" % (rng.choice(SR + S4), rng.choice([-16, -12, -8, -4, 0, 4, 8, 12]))]))
+            elif x < 0.96 and not calm:
+                out.append("\tfstd\t%fr0, 0(%r4)")                # the status, T cleared
+            else:
+                out.append("\taddi\t1, %r7, %r7")
+        return out
+
+    def vector(calm, irq, k):
+        lo, hi = (-3, 3) if calm else (-40, 40)
+        vals = [d2w(rand_normal_double(rng, lo, hi)) for _ in range(4)]
+        if not calm and rng.random() < 0.25:
+            vals[rng.randrange(4)] = rng.choice([0, 0x8000000000000000, 0x7FF0000000000000, 0x7FF4000000000000,
+                                                 0x0000000000000001, 0x7FEFFFFFFFFFFFFF, 0x0010000000000000])
+        svals = [f2w(rand_normal_double(rng, lo, hi)) for _ in range(8)]
+        rm = rng.randrange(4)
+        status = rm << 9 | (0x20 if (not calm and rng.random() < 0.3) else 0) | (rng.choice([0, 0, 0, 1, 0x1F]) if not calm else 0)
+        b = li(3, FPSEQ_AREA + 16) + li(4, FPSEQ_AREA + 64 + 16)
+        # the pool at r3 - 16 .. r3 + 15, the scratch at r4 - 16 .. r4 + 15, the status and the singles after it
+        for i, v in enumerate(vals):
+            b += li(13, v >> 32) + ["\tstw\t%%r13, %d(%%r3)" % (-16 + 8 * i)] + li(13, v & 0xFFFFFFFF) + ["\tstw\t%%r13, %d(%%r3)" % (-12 + 8 * i)]
+            b += li(13, vals[(i + 1) % 4] >> 32) + ["\tstw\t%%r13, %d(%%r4)" % (-16 + 8 * i)] + ["\tstw\t%%r0, %d(%%r4)" % (-12 + 8 * i)]
+        b += ["\tldo\t112(%r3), %r5", "\tldo\t32(%r5), %r10"] + li(13, status) + ["\tstw\t%r13, 0(%r5)", "\tstw\t%r0, 4(%r5)"]
+        for i, v in enumerate(svals):
+            b += li(13, v) + ["\tstw\t%%r13, %d(%%r%d)" % (-16 + 4 * (i % 4), 5 if i < 4 else 10)]
+        b += ["\tfldd\t0(%r5), %fr0", "\tfldd\t0(%r5), %fr1"]
+        b += ["\tfldd\t%d(%%r3), %%fr%d" % (-16 + 8 * (i % 4), 4 + i) for i in range(8)]
+        b += ["\tfldw\t%d(%%r%d), %%fr%d%s" % (-16 + 4 * (i % 4), 5 if i < 4 else 10, 16 + i // 2, "LR"[i % 2]) for i in range(8)]
+        b += ["\tldi\t0, %r6", "\tldi\t0, %r7"]
+        if irq:
+            # an external interrupt (the interval timer) k ticks from here; the handler returns
+            # to the interrupted instruction (trap log +36), as an OS does
+            b += li(12, TRAPLOG) + ["\tldi\t1, %r13", "\tstw\t%r13, 36(%r12)", "\tldi\t-1, %r13", "\tmtctl\t%r13, %cr23",
+                  "\tldil\tL%0x80000000, %r13", "\tmtctl\t%r13, %cr15", "\tssm\t1, %r0",
+                  "\tmfctl\t%cr16, %r13", "\tldo\t%d(%%r13), %%r13" % k, "\tmtctl\t%r13, %cr16"]
+        b += one(calm, 28)
+        if irq:
+            b += ["\tldi\t150, %r13", "\taddib,>\t-1, %r13, .", "\tnop", "\trsm\t1, %r0", "\tstw\t%r0, 36(%r12)",
+                  "\tmtctl\t%r0, %cr15", "\tldi\t-1, %r13", "\tmtctl\t%r13, %cr23"]
+        # the dump: the status first (FSTD fr0 clears T, so the rest does not trap)
+        dump = ["%fr0"] + DR + ["%%fr%d" % n for n in range(16, 20)] + ["%fr1"]
+        for r in dump:
+            b += ["\tfstd\t%s, 0(%%r9)" % r, "\tldo\t8(%r9), %r9"]
+        b += ["\tstw,ma\t%r6, 4(%r9)", "\tstw,ma\t%r7, 4(%r9)"]
+        for i in range(8):
+            b += ["\tldw\t%d(%%r4), %%r13" % (-16 + 4 * i), "\tstw,ma\t%r13, 4(%r9)"]
+        b += ["\tstw,ma\t%r0, 4(%r9)"] * (FPSEQ_WORDS - 2 * len(dump) - 2 - 8)
+        return b
+
+    for gname, calm, irq, n in (("calm", True, False, 70), ("wild", False, False, 70),
+                                ("calm-irq", True, True, 70), ("wild-irq", False, True, 50)):
+        body, ins = [], []
+        for v in range(n):
+            k = rng.randint(8, 140)
+            body += vector(calm, irq, k); ins.append({"k": k})
+        suite.add(gname, n, FPSEQ_WORDS, body, ins)
+    return suite
+
+
 GENERATORS = {"alu1": gen_alu1, "alu2": gen_alu2, "shift": gen_shift,
               "mem": gen_mem, "branch": gen_branch, "trap": gen_trap,
               "fp": gen_fp, "fpedge": gen_fpedge, "max1": gen_max1, "sys": gen_sys, "cache": gen_cache, "tlbx": gen_tlbx,
-              "link": gen_link, "perf": gen_perf}
+              "link": gen_link, "perf": gen_perf, "fpseq": gen_fpseq}
 
 
 def main(argv):
     if len(argv) != 3 or argv[1] not in GENERATORS:
         sys.exit(__doc__)
-    rng = random.Random({"alu1": 1, "alu2": 3, "shift": 2, "mem": 4, "branch": 5, "trap": 6, "fp": 7, "fpedge": 8, "max1": 9, "sys": 10, "cache": 11, "tlbx": 12, "link": 13, "perf": 14}[argv[1]] * 0x715)
+    rng = random.Random({"alu1": 1, "alu2": 3, "shift": 2, "mem": 4, "branch": 5, "trap": 6, "fp": 7, "fpedge": 8, "max1": 9, "sys": 10, "cache": 11, "tlbx": 12, "link": 13, "perf": 14, "fpseq": 15}[argv[1]] * 0x715)
     suite = GENERATORS[argv[1]](rng)
     os.makedirs(argv[2], exist_ok=True)
     suite.write(argv[2])

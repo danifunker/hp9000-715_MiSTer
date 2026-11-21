@@ -61,7 +61,23 @@ trims, a CPU fetch timing cut; every clock met, 35.5k ALMs); the only board it w
 core misbehaved and 11.11 hung, cause unknown. **Next:
 `RESUME-20261018-wrapup.md`** (the second board, the last 0.009 ns, I/O,
 NeXTSTEP). Quartus on this box: the DSPPC603 / Apple Pippin session has
-priority (user, 2026-10-18).
+priority (user, 2026-10-18). **2026-11-21, branch `cpu-fpu-speed`, released
+as build 66 (`release/HP9K715_20261121.rbf`, tested with HP-UX 10.20 on .92
+only):** the FP unit that runs
+operations beside the pipeline is the default (`pa_fpunit.sv` + `pa_fpdp.sv`;
+`PA_FPU_SEQ` = build 65's), the TLB's protection is in LUT RAM, the walker
+inserts once, D predicts returns (a return stack) and conditional branches (a
+history table), and a branch target buffer in the fetch unit takes the bubble
+off predicted branches, and the I-LAB has four entries; fit rc3 (2026-11-21)
+meets every clock (core +0.635 ns, 34.6k ALMs) and on the board Whetstone is
+15.1 -> 36.4 MWIPS, Dhrystone 81.3k -> 110k lps, the UnixBench index 5.0 ->
+5.9 (`docs/design/cpu-timing.md` 10-15; 15 has the first-level data TLB that
+was built, passed and left out, kept in `scratch/rtl-ia`; 12.2 has
+and 14 the clock: five cuts with no cycle cost, the stages now evenly loaded at
+about 67.5 MHz, 68 MHz not promised, what 70 and 80 MHz take; 13.2 has the delay
+slot that ran twice, found only on the board). What broke twelve fits was a
+divide recurrence chaining three subtracters in a cycle: **no carry chain
+behind another in one cycle** in this device (cpu-timing.md 11).
 
 ## The user's process
 
@@ -113,7 +129,7 @@ priority (user, 2026-10-18).
 | `RESUME-20261009-artist-x.md` | superseded: CDE on the board (build 18), review 09's X fixes + the timing split in build 20 (to check), the board tools (key/mouse/vram), what is still missing (HDMI check, LUT1/attribute planes, parametric/dashed lines, release) |
 | `docs/design/cpu-requests.md` | system -> CPU requests between those streams |
 | `docs/reference/rom/` | the ROM analysis: README (index + headline FPGA demands), BOOTFLOW, HARDWARE (incl. the reconstructed MIOC), FIRMWARE |
-| `rtl/cpu/` | the PA-7100LC core, being built: `pa_pkg.sv` (control word), `pa_decode.sv`, the units `pa_alu.sv` (adds/compares/logical/unit/DCOR/DS + conditions), `pa_shift.sv` (shift/extract/deposit), `pa_max1.sv` (MAX-1), `pa_ldst.sv` (address generation, store byte lanes, load extraction) -- unit-tested against every suite vector (`make -C verilator tb_alu tb_shift tb_max1 tb_ldst`); **`pa_cpu.sv` = the pipelined core** (cpu.md 6.8 ports; `pa_fetch.sv` F1/F2 + UIB, `pa_core.sv` D/E/M/W, `pa_regfile.sv` 2R2W MLAB GRs + shadows, `pa_icache.sv` L2-I + L1-I, `pa_dcache.sv` L2-D, `pa_cache_ram.sv`, `pa_tlb.sv` UTLB + block entries, `pa_biu.sv` line + uncached ports, `pa_cr16.sv`; the hardware walker and the I-LAB live in `pa_core`/`pa_fetch`), caches with full diagnose access, virtual mode; **`pa_fpunit.sv` + `pa_fpu.sv` = the FPU** (FR file, FPSR/compare queue/exception registers, the multi-cycle engine; one operation at a time, STUBS S-012; `make -C verilator tb_fpu` is its unit bench); `pa_core_seq.sv` is the sequential **reference** core it is co-simulated against |
+| `rtl/cpu/` | the PA-7100LC core, being built: `pa_pkg.sv` (control word), `pa_decode.sv`, the units `pa_alu.sv` (adds/compares/logical/unit/DCOR/DS + conditions), `pa_shift.sv` (shift/extract/deposit), `pa_max1.sv` (MAX-1), `pa_ldst.sv` (address generation, store byte lanes, load extraction) -- unit-tested against every suite vector (`make -C verilator tb_alu tb_shift tb_max1 tb_ldst`); **`pa_cpu.sv` = the pipelined core** (cpu.md 6.8 ports; `pa_fetch.sv` F1/F2 + UIB, `pa_core.sv` D/E/M/W, `pa_regfile.sv` 2R2W MLAB GRs + shadows, `pa_icache.sv` L2-I + L1-I, `pa_dcache.sv` L2-D, `pa_cache_ram.sv`, `pa_tlb.sv` UTLB + block entries, `pa_biu.sv` line + uncached ports, `pa_cr16.sv`; the hardware walker and the I-LAB live in `pa_core`/`pa_fetch`), caches with full diagnose access, virtual mode; **the FPU: `pa_fpunit.sv` + `pa_fpdp.sv`** (the default since 2026-11-20: operations run beside the pipeline in four stages and commit in W, cpu.md 6.11.1; STUBS S-030, S-032) and `pa_fpunit_seq.sv` + `pa_fpu.sv` (build 65's sequential unit and its multi-cycle engine, macro `PA_FPU_SEQ`, STUBS S-012; `make -C verilator tb_fpu` is the engine's unit bench; the reference of the `fpseq` suite); `pa_core_seq.sv` is the sequential **reference** core it is co-simulated against |
 | `rtl/hp715.sv` | **the machine** (`docs/design/system.md`): `pa_cpu` + `mioc.sv` (address decoder, memory blocks, ECC with `mioc_ecc.sv`, MIOC registers, CPU HPA, broadcast), `lasi/` (interrupt controller, misc registers, `lasi_uart.sv` 16550A, `lasi_ps2.sv` ports, `ps2_dev.sv` keyboard/mouse models), `hp_xbus.sv` (EEPROM, LED latch, board ID), `wax_stub.sv`, `rom_loader.sv` (ioctl ROM download + the S-011 patch). RAM, check store and ROM store are ports |
 | `rtl/artist/` | `artist.sv`: the built-in graphics (`docs/design/artist.md`; reviews 08, 09): registers, the row-span drawing engine on the `vr_*` VRAM port (and the attribute plane), vectors, the font engine, the LUT load; `artist_video.sv`: the display (a line ahead from DDR3 on `rf_*`, LUT0/LUT1, the cursor, the core's video); unit bench `make -C verilator tb_artist` |
 | `rtl/scsi/` | `ncr53c710.sv` (the 53C710 in LASI page 6: SCRIPTS, DMA via the MIOC `dma_*` port) and `scsi_targets.sv` (disks ID 6/5, CD-ROM ID 2 on hps_io block devices) -- written 2026-10-08, not yet exercised (STUBS S-020/S-021) |
@@ -124,7 +140,7 @@ priority (user, 2026-10-18).
 | `docs/design/cpu-timing.md` | **the timing/area log**: every Quartus fit of the CPU (`scratch/cpu_fmax/`, `run.sh <revision>`), the pipeline decisions and their bubble costs |
 | `tests/cpu/` | **pacputest**: bare-metal CPU test ROMs (gen_tests.py, 12 suites incl. `sys`, `cache`, `tlbx` and `fpedge`), QEMU reference logs (`ref/qemu`), the independent reference model (`model.py`: integer, MAX-1 and the PCX-L FPU rules) and `compare.py`; see its README |
 | `verilator/` | the GUI simulator (`make && ./obj_dir/Vemu`), unit benches (`tb/`, `make tb_alu` ...), the CPU test harness (`cputest/`: core + ROM/RAM/UART, runs a suite ROM; `PIPE` parameter picks the core) and the lockstep co-simulation (`cosim/`) |
-| `tests/run-cputest.sh` | **CPU regression**: every suite ROM (12, incl. `fp` against QEMU and `fpedge` against the PCX-L model in `model.py`) on the RTL core (`CORE=pipe` default, `CORE=seq`), checked against the model or QEMU (known QEMU bugs excused); `tests/run-cosim.sh` runs both cores in lockstep (`verilator/cosim/`) and diffs every retired instruction and the GR/PSW state |
+| `tests/run-cputest.sh` | **CPU regression**: every suite ROM (14, incl. `fp` against QEMU, `fpedge` against the PCX-L model in `model.py` and `fpseq` against build 65's log) on the RTL core (`CORE=pipe` default, `CORE=pipeseq` with the sequential FP unit, `CORE=seq`), checked against the model or QEMU (known QEMU bugs excused); `tests/run-cosim.sh` runs both cores in lockstep (`verilator/cosim/`) and diffs every retired instruction and the GR/PSW state |
 | `tools/rom/` | ROM analysis tools (`annotate.py` -> `roms/disasm/`, `romlib.py`, `firmware_map.py check`, symbols in `tools/rom/symbols/*.sym`) |
 | `tools/hpux/` | `qcow2.py` (read qcow2 without converting), `hpdisk.py` (LIF, LVM, HFS), `vxfs.py` (the VxFS root: ls, cat, get, find), `som.py` (SOM objects -> symbol-annotated disassembly) |
 | `roms/disasm/`, `roms/hpux/` | generated listings, and HP-UX files pulled from the 10.20 image (`vmunix`, `system`, ISL ...) -- not committed |

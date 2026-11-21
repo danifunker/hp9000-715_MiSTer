@@ -68,6 +68,12 @@ module pa_fetch (
     input  logic        redir_slot_in_d,    // E's redirect: the core holds the slot in D (nothing here is it)
     input  logic        redir_d,            // D's prediction redirects (E or W may override it)
     input  logic [31:0] redir_d_target,     // its target (not E's: the early lookup's address)
+    input  logic [31:0] redir_tp4,          // a branch redirect's target + 4 (not W's)
+    input  logic [31:0] redir_d_tp4, redir_d_tp8,   // D's target + 4, + 8
+    // the branch target buffer's write (from D: a predicted branch that had to redirect; from
+    // E, with btb_wv = 0: an instruction that was steered and should not have been)
+    input  logic        btb_we, btb_wv,
+    input  logic [31:0] btb_wpc, btb_wt,
     // F2 -> D
     output logic        f2_valid,
     output logic [31:0] f2_insn,
@@ -78,6 +84,8 @@ module pa_fetch (
     output logic        f2_itlb,        // ITLB miss (the word is a NOP)
     output logic        f2_imp,         // no execute rights at this PL (trap 7)
     output logic [2:0]  f2_type,        // the page's AR type
+    output logic        f2_btb,         // the fetch after this instruction's slot went to f2_bt
+    output logic [31:0] f2_bt,
     // I-cache lookup and fill
     output logic        ic_lk_en,
     output logic        ic_lk_drop,         // this cycle's lookup is not F1's (see d_issue)
@@ -119,13 +127,27 @@ module pa_fetch (
     logic        burst;                 // a burst is in flight for f1
 
     // ---- I-LAB
-    logic        ilab_valid;
-    logic [15:0] ilab_space;
-    logic [19:0] ilab_vpn, ilab_rpn;
+    // four entries {space, vpn} -> {rpn, execute rights per PL, AR type}, refilled in turn
+    localparam int ILN = 4;
+    logic [ILN-1:0] ilab_v;
+    logic [35:0] ilab_tag [ILN];
+    logic [19:0] ilab_rpn_a [ILN];
+    logic [3:0]  ilab_xok_a [ILN];
+    logic [2:0]  ilab_type_a [ILN];
+    logic [1:0]  ilab_ptr;
+    logic        ilab_hit;
+    logic [19:0] ilab_rpn;
     logic [3:0]  ilab_xok;
     logic [2:0]  ilab_type;
     logic        f1_tmiss;              // F1's page is not in the TLB
-    wire ilab_hit = ilab_valid && ilab_space == f1_iasq_f && ilab_vpn == f1_iaoq_f[31:12];
+    always_comb begin
+        ilab_hit = 1'b0; ilab_rpn = 20'd0; ilab_xok = 4'd0; ilab_type = 3'd0;
+        for (int k = 0; k < ILN; k++)
+            if (ilab_v[k] && ilab_tag[k] == {f1_iasq_f, f1_iaoq_f[31:12]}) begin
+                ilab_hit = 1'b1; ilab_rpn = ilab_rpn | ilab_rpn_a[k];
+                ilab_xok = ilab_xok | ilab_xok_a[k]; ilab_type = ilab_type | ilab_type_a[k];
+            end
+    end
     wire f1_virt  = psw_c;
     wire f1_xlat  = !f1_virt || ilab_hit;                       // translation known
     wire [31:0] f1_pa = f1_virt ? {ilab_rpn, f1_iaoq_f[11:0]} : f1_iaoq_f;
@@ -153,7 +175,13 @@ module pa_fetch (
     // I-cache: look up the instruction entering F1; re-issue F1's lookup when
     // the engine took the read port in between
     logic issue, redir_issue, d_issue;
-    wire reissue = f1_valid && !f1_io && !ic_lk_valid && !ic_busy && !issue;
+    // F1 cannot leave without a lookup and has none (the engine took the read port, or D's
+    // early lookup displaced it): look it up again. No hit, so no issue, in such a cycle.
+    wire f1_wait_lk = f1_valid && !f1_io && !ic_lk_valid && !f1_tmiss && !(f1_xlat && f1_imp);
+    wire reissue = f1_wait_lk && !ic_busy;
+    // D redirects and its delay slot is already in F2 or F1: if a lookup is made it is the
+    // target's (d_issue: the slot leaves F1 or is in F2); else the slot enters F1 now
+    wire lk_tgt = redir_d && (f2_valid || f1_valid);
     function automatic logic [4:0] ihash_of(input logic [15:0] sp);
         return ihash[0] ? {sp[4], sp[3], sp[0], sp[1], sp[2]} : 5'd0;
     endfunction
@@ -164,9 +192,18 @@ module pa_fetch (
     // cycle, the lookup was made for nothing: lk_drop keeps it from counting as F1's
     // (the I-cache trusts that a valid lookup is F1's: it compares the RPN only), and
     // reissue looks F1 up again.
-    assign ic_lk_en   = issue || reissue || d_issue;
-    assign ic_lk_addr = d_issue ? redir_d_target : issue ? nf : f1_iaoq_f;
-    assign ic_lk_hash = psw_c ? ihash_of(d_issue ? nsb : issue ? nsf : f1_iasq_f) : 5'd0;
+    // the address by early conditions only; the enable has the late ones (F1's hit in issue and
+    // d_issue). A re-lookup of F1 waits a cycle when D redirects (the address is the target's).
+    assign ic_lk_en   = issue || d_issue || (reissue && !lk_tgt);
+    assign ic_lk_addr = lk_tgt ? redir_d_target : f1_wait_lk ? f1_iaoq_f : nf;
+    assign ic_lk_hash = psw_c ? ihash_of(lk_tgt ? nsb : f1_wait_lk ? f1_iasq_f : nsf) : 5'd0;
+`ifdef VERILATOR
+    always_ff @(posedge clk) if (rst_n) begin
+        if (f1_wait_lk && issue) $error("pa_fetch: issue while F1 waits for a lookup");
+        if (d_issue && !lk_tgt) $error("pa_fetch: d_issue without lk_tgt");
+        if (issue && !d_issue && lk_tgt && !redir_kill_all && !redir_from_e) $error("pa_fetch: issue of nf with the target's address");
+    end
+`endif
     assign ic_lk_drop = d_issue && !redir_issue;
     assign ic_f1_addr = f1_iaoq_f;
     assign ic_f1_rpn  = f1_pa[31:12];
@@ -189,21 +226,53 @@ module pa_fetch (
 
     // slot compares from registers (n_f2_iaoq_f is f1's or f2's front, n_f1_iaoq_f
     // is nf or f1's), selected by the advance decisions and the redirect source
-    wire sl_f2_e = f2_iaoq_f == redir_slot_e, sl_f2_d = f2_iaoq_f == redir_slot_d;
-    wire sl_f1_e = f1_iaoq_f == redir_slot_e, sl_f1_d = f1_iaoq_f == redir_slot_d;
-    wire sl_nf_e = nf == redir_slot_e,        sl_nf_d = nf == redir_slot_d;
-    wire sl_f2 = redir_from_e ? sl_f2_e : sl_f2_d;
-    wire sl_f1 = redir_from_e ? sl_f1_e : sl_f1_d;
-    wire sl_nf = redir_from_e ? sl_nf_e : sl_nf_d;
-    wire n_f2_slot = adv_f2 ? sl_f1 : sl_f2;
-    logic n_f1_slot;                                 // issue ? sl_nf : sl_f1, set below
-    // D's view: the slot compares against D's slot only (E is not redirecting)
-    wire n_f2_slot_d = adv_f2 ? sl_f1_d : sl_f2_d;
-    logic n_f1_slot_d;
+    // (E's redirects only: D's redirect finds its slot by position, below)
+    wire sl_f2_e = f2_iaoq_f == redir_slot_e;
+    wire sl_f1_e = f1_iaoq_f == redir_slot_e;
+    wire sl_nf_e = nf == redir_slot_e;
+    wire n_f2_slot = adv_f2 ? sl_f1_e : sl_f2_e;
+    logic n_f1_slot;                                 // issue ? sl_nf_e : sl_f1_e, set below
     logic slot_found;                                // the redirect's slot already kept (D, then F2)
+
+    // ---------------------------------------------------------------- branch target buffer
+    // 64 entries {valid, tag = address bits 8-15, target}, read with F1's address.
+    // When F1's instruction has an entry and its delay slot is issued (F1 moves on), the slot
+    // gets the target as its IAOQ back, the next fetch is the target and the one after it
+    // target + 4: branch, slot, target with no bubble. Not when F1's own back is not its
+    // address + 4 (it is a delay slot itself: f1_seq = 0). The core checks every use
+    // (f2_btb, f2_bt) and writes the buffer. Nothing read from the RAM goes unchecked: an
+    // entry read in the cycle it is written is undefined in the device (asynchronous read),
+    // so the target + 4 is added here, not stored (a stored one passed the core's check of
+    // the target and sent the fetch into garbage on the board, 2026-11-20).
+    (* ramstyle = "MLAB, no_rw_check" *) logic [40:0] btb_lo [32];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [40:0] btb_hi [32];
+    initial for (int i = 0; i < 32; i++) begin btb_lo[i] = 41'd0; btb_hi[i] = 41'd0; end
+    logic        btb_we_r, btb_wv_r;
+    logic [31:0] btb_wpc_r, btb_wt_r;
+    wire  [40:0] btb_wd = {btb_wv_r, btb_wpc_r[15:8], btb_wt_r};
+    always_ff @(posedge clk) begin
+        btb_we_r <= rst_n && btb_we; btb_wv_r <= btb_wv; btb_wpc_r <= btb_wpc; btb_wt_r <= btb_wt;
+        if (btb_we_r && !btb_wpc_r[7]) btb_lo[btb_wpc_r[6:2]] <= btb_wd;
+        if (btb_we_r &&  btb_wpc_r[7]) btb_hi[btb_wpc_r[6:2]] <= btb_wd;
+    end
+    wire [40:0] btb_e = f1_iaoq_f[7] ? btb_hi[f1_iaoq_f[6:2]] : btb_lo[f1_iaoq_f[6:2]];
+    logic        f1_seq, nb_seq;         // f1_iaoq_b == f1_iaoq_f + 4; nb == nf + 4
+    // PA_BTB_OFF: no steering (a build to compare with); PA_BTB_NOTAG: every entry matches (a
+    // simulation stress of the core's checks: wrong steering all the time)
+`ifdef PA_BTB_OFF
+    wire         btb_use = 1'b0;
+`elsif PA_BTB_NOTAG
+    wire         btb_use = f1_valid && f1_seq && btb_e[40];
+`else
+    wire         btb_use = f1_valid && f1_seq && btb_e[40] && btb_e[39:32] == f1_iaoq_f[15:8];
+`endif
+    wire  [31:0] btb_t = btb_e[31:0], btb_t4 = btb_e[31:0] + 32'd4;
+    logic        n_f1_seq, n_f2_btb, n_nb_seq;
+    logic [31:0] n_f2_bt;
 
     always_comb begin
         n_f1_valid = f1_valid; n_f1_iaoq_f = f1_iaoq_f; n_f1_iaoq_b = f1_iaoq_b;
+        n_f1_seq = f1_seq; n_f2_btb = f2_btb; n_f2_bt = f2_bt; n_nb_seq = nb_seq;
         n_f1_iasq_f = f1_iasq_f; n_f1_iasq_b = f1_iasq_b;
         n_f2_valid = f2_valid; n_f2_iaoq_f = f2_iaoq_f; n_f2_iaoq_b = f2_iaoq_b;
         n_f2_iasq_f = f2_iasq_f; n_f2_iasq_b = f2_iasq_b; n_f2_insn = f2_insn; n_f2_err = f2_err;
@@ -217,27 +286,32 @@ module pa_fetch (
             n_f2_iaoq_f = f1_iaoq_f; n_f2_iaoq_b = f1_iaoq_b;
             n_f2_iasq_f = f1_iasq_f; n_f2_iasq_b = f1_iasq_b;
             n_f2_insn = f1_word; n_f2_err = f1_err; n_f2_perr = f1_perr;
+            n_f2_btb = 1'b0; n_f2_bt = btb_t;
             n_f2_itlb = f1_tmiss; n_f2_imp = f1_imp; n_f2_type = f1_virt ? ilab_type : 3'd0;
             f1_consumed = f1_ready;
         end
         issue = !f1_valid || f1_consumed;
-        n_f1_slot = issue ? sl_nf : sl_f1;
-        n_f1_slot_d = issue ? sl_nf_d : sl_f1_d;
-        // D's early lookup as if neither E nor W redirected: the F1 the D redirect
-        // would leave is free unless it holds D's slot (and F2 does not)
-        d_issue = redir_d && !((issue || f1_valid) && n_f1_slot_d && !(n_f2_valid && n_f2_slot_d));
+        n_f1_slot = issue ? sl_nf_e : sl_f1_e;
+        // D's early lookup as if neither E nor W redirected: F1 is free for the target unless
+        // it keeps D's delay slot, which is the instruction behind D's in the fetch order --
+        // F2's (it goes to D now) or the one moving F1 -> F2, else the one in or entering F1
+        d_issue = redir_d && (f2_valid || n_f2_valid);
         slot_found = 1'b0;
         redir_issue = 1'b0;
         if (issue) begin
             n_f1_valid = 1'b1;
             n_f1_iaoq_f = nf; n_f1_iaoq_b = nb; n_f1_iasq_f = nsf; n_f1_iasq_b = nsb;
             n_nf = nb; n_nb = nb + 32'd4; n_nsf = nsb;
+            n_f1_seq = nb_seq; n_nb_seq = 1'b1;
+            if (f1_consumed && btb_use) begin        // this issue is the delay slot of F1's branch
+                n_f1_iaoq_b = btb_t; n_nf = btb_t; n_nb = btb_t4; n_f1_seq = 1'b0; n_f2_btb = 1'b1;
+            end
         end
 
         // 2. redirect, applied to the advanced state
         if (redir_kill_all) begin
             n_f1_valid = 1'b0; n_f2_valid = 1'b0;
-            n_nf = redir_target; n_nb = redir_back;
+            n_nf = redir_target; n_nb = redir_back; n_nb_seq = 1'b0;
             n_nsf = redir_space; n_nsb = redir_back_space;
         end else if (redir) begin
             // The slot is the *oldest* instruction at that address: D's if the core
@@ -250,19 +324,38 @@ module pa_fetch (
             // nullifies the branch and redirects to the slot's successor, both copies
             // matched the slot: the second ran as the first's delay slot, with the first
             // copy's branch target as its IAOQ back, and B,L linked to target + 4.
-            slot_found = redir_slot_in_d;
-            if (n_f2_valid && n_f2_slot && !slot_found) begin
-                n_f2_iaoq_b = redir_target;
-                if (redir_new_space) n_f2_iasq_b = redir_space;
-                slot_found = 1'b1;
-            end else
-                n_f2_valid = 1'b0;
-            if (n_f1_valid && n_f1_slot && !slot_found) begin
-                n_f1_iaoq_b = redir_target;
-                if (redir_new_space) n_f1_iasq_b = redir_space;
-            end else
-                n_f1_valid = 1'b0;
-            n_nf = redir_target; n_nb = redir_target + 32'd4;
+            // The slot may also be the instruction F2 hands to D in this very cycle (the
+            // core keeps it): then nothing left here is the slot, whatever its address.
+            // With the target buffer a loop that branches to itself is fetched branch,
+            // slot, branch, slot; without this the next iteration's copy of the slot was
+            // kept as well and the delay slot ran twice (HP-UX's memory-clear loops, on the
+            // board 2026-11-20; `br-self-slot` in the perf suite, the test bench's
+            // duplicate-retire check).
+            if (redir_from_e) begin
+                slot_found = redir_slot_in_d || (adv_f2 && f2_valid && sl_f2_e);
+                if (n_f2_valid && n_f2_slot && !slot_found) begin
+                    n_f2_iaoq_b = redir_target; n_f2_btb = 1'b0;
+                    if (redir_new_space) n_f2_iasq_b = redir_space;
+                    slot_found = 1'b1;
+                end else
+                    n_f2_valid = 1'b0;
+                if (n_f1_valid && n_f1_slot && !slot_found) begin
+                    n_f1_iaoq_b = redir_target; n_f1_seq = 1'b0;
+                    if (redir_new_space) n_f1_iasq_b = redir_space;
+                end else
+                    n_f1_valid = 1'b0;
+            end else begin
+                // D's redirect: its slot by position (the fetch order is the truth; no address
+                // compare in front of the I-cache's lookup address, cpu-timing.md 15)
+                if (adv_f2 && f2_valid) begin               // F2's: it goes to D now, the core patches it
+                    n_f2_valid = 1'b0; n_f1_valid = 1'b0;
+                end else if (n_f2_valid) begin              // the one moving F1 -> F2
+                    n_f2_iaoq_b = redir_target; n_f2_btb = 1'b0; n_f1_valid = 1'b0;
+                end else begin                              // the one in, or entering, F1
+                    n_f1_iaoq_b = redir_target; n_f1_seq = 1'b0;
+                end
+            end
+            n_nf = redir_target; n_nb = redir_tp4; n_nb_seq = 1'b1;
             n_nsf = redir_new_space ? redir_space : n_nsb;
             n_nsb = n_nsf;
             // D's prediction: the issue slot of this cycle went to the wrong path and was
@@ -271,22 +364,31 @@ module pa_fetch (
             // comes out of the ALU too late in the cycle for the I-cache's address register.
             if (!redir_from_e && !n_f1_valid) begin
                 redir_issue = 1'b1;
-                n_f1_valid = 1'b1; n_f1_iaoq_f = redir_target; n_f1_iaoq_b = redir_target + 32'd4;
+                n_f1_valid = 1'b1; n_f1_iaoq_f = redir_target; n_f1_iaoq_b = redir_d_tp4;
                 n_f1_iasq_f = n_nsf; n_f1_iasq_b = n_nsf;
-                n_nf = redir_target + 32'd4; n_nb = redir_target + 32'd8;
+                n_nf = redir_d_tp4; n_nb = redir_d_tp8; n_f1_seq = 1'b1;
             end
         end
     end
+
+`ifdef VERILATOR
+    always_ff @(posedge clk) if (rst_n && redir && !redir_kill_all) begin
+        if (redir_tp4 != redir_target + 32'd4) $error("pa_fetch: redir_tp4 %h, target %h", redir_tp4, redir_target);
+        if (!redir_from_e && (redir_d_tp4 != redir_target + 32'd4 || redir_d_tp8 != redir_target + 32'd8))
+            $error("pa_fetch: redir_d_tp4/8 %h %h, target %h", redir_d_tp4, redir_d_tp8, redir_target);
+    end
+`endif
 
     // ---------------------------------------------------------------- registers
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             nf <= 32'hF000_0004; nb <= 32'hF000_0008; nsf <= 16'd0; nsb <= 16'd0;
             f1_valid <= 1'b0; f2_valid <= 1'b0;
+            f1_seq <= 1'b0; f2_btb <= 1'b0; f2_bt <= 32'd0; nb_seq <= 1'b1;
             f1_iaoq_f <= 0; f1_iaoq_b <= 0; f1_iasq_f <= 0; f1_iasq_b <= 0;
             f2_iaoq_f <= 0; f2_iaoq_b <= 0; f2_iasq_f <= 0; f2_iasq_b <= 0; f2_insn <= 0; f2_err <= 0;
             f2_perr <= 0; f2_itlb <= 0; f2_imp <= 0; f2_type <= 0; f1_ferr <= 1'b0; f1_tmiss <= 1'b0; ic_fill_req <= 1'b0;
-            ilab_valid <= 1'b0; ilab_space <= 0; ilab_vpn <= 0; ilab_rpn <= 0; ilab_xok <= 0; ilab_type <= 0;
+            ilab_v <= '0; ilab_ptr <= 2'd0;
             ic_fill_addr <= 0; ic_fill_hash <= 0; ic_fill_rpn <= 0;
             uib_valid <= 1'b0; uib_err <= 1'b0; uib_tag <= 27'd0; burst <= 1'b0;
             for (int i = 0; i < 4; i++) uib[i] <= 64'd0;
@@ -297,16 +399,17 @@ module pa_fetch (
             f2_iasq_f <= n_f2_iasq_f; f2_iasq_b <= n_f2_iasq_b; f2_insn <= n_f2_insn; f2_err <= n_f2_err;
             f2_perr <= n_f2_perr; f2_itlb <= n_f2_itlb; f2_imp <= n_f2_imp; f2_type <= n_f2_type;
             nf <= n_nf; nb <= n_nb; nsf <= n_nsf; nsb <= n_nsb;
+            f1_seq <= n_f1_seq; f2_btb <= n_f2_btb; f2_bt <= n_f2_bt; nb_seq <= n_nb_seq;
             if (issue || redir_issue) begin f1_ferr <= 1'b0; f1_tmiss <= 1'b0; end
 
             // I-LAB refill
             if (it_ack) begin
                 if (it_hit) begin
-                    ilab_valid <= 1'b1; ilab_space <= it_space; ilab_vpn <= it_vpn; ilab_rpn <= it_rpn;
-                    ilab_xok <= it_xok; ilab_type <= it_type;
+                    ilab_v[ilab_ptr] <= 1'b1; ilab_tag[ilab_ptr] <= {it_space, it_vpn}; ilab_rpn_a[ilab_ptr] <= it_rpn;
+                    ilab_xok_a[ilab_ptr] <= it_xok; ilab_type_a[ilab_ptr] <= it_type; ilab_ptr <= ilab_ptr + 2'd1;
                 end else f1_tmiss <= 1'b1;
             end
-            if (ilab_inval) ilab_valid <= 1'b0;
+            if (ilab_inval) ilab_v <= '0;
 
             // I-cache line fill: non-speculative, only for a missing, unkilled F1
             if (ic_fill_req) begin

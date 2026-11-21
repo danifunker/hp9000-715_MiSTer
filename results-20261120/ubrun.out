@@ -1,0 +1,118 @@
+UnixBench 6.0.1-ubrun
+System: HP-UX B.10.20 U; 9000/715
+Programs: /tmp/ub/UnixBench/portable/hpux
+Scratch:  /tmp/ub/UnixBench/portable/hpux/tmp
+
+Dhrystone 2 using register variables    
+    pass  1:        96288.0 lps in 10.080 s
+    pass  2:        96544.9 lps in 10.055 s
+    pass  3:        96481.3 lps in 10.059 s
+    pass  4:        96634.8 lps in 10.058 s
+    pass  5:        96481.2 lps in 10.058 s
+    pass  6:        96763.0 lps in 10.059 s
+    pass  7:        96671.8 lps in 10.058 s
+    pass  8:        96536.9 lps in 10.058 s
+    pass  9:        96634.6 lps in 10.058 s
+    pass 10:        80982.8 lps in 10.058 s
+Double-Precision Whetstone              
+    pass  1:           31.9 MWIPS in 11.286 s
+    pass  2:           32.4 MWIPS in 11.105 s
+    pass  3:           36.1 MWIPS in 9.982 s
+    pass  4:           36.0 MWIPS in 9.988 s
+    pass  5:           36.1 MWIPS in 9.686 s
+    pass  6:           36.2 MWIPS in 9.674 s
+    pass  7:           36.0 MWIPS in 9.712 s
+    pass  8:           36.1 MWIPS in 9.697 s
+    pass  9:           36.1 MWIPS in 9.973 s
+    pass 10:           36.1 MWIPS in 9.684 s
+Execl Throughput                        
+    pass  1:           36.9 lps in 29.890 s
+    pass  2:           39.4 lps in 30.000 s
+    pass  3:           38.6 lps in 29.999 s
+File Copy 1024 bufsize 2000 maxblocks   
+    pass  1:          241.0 KBps in 30.000 s
+    pass  2:          249.0 KBps in 30.000 s
+    pass  3:          246.0 KBps in 30.000 s
+File Copy 256 bufsize 500 maxblocks     
+    pass  1:          224.0 KBps in 30.100 s
+    pass  2:          224.0 KBps in 30.100 s
+    pass  3:          222.0 KBps in 30.300 s
+File Copy 4096 bufsize 8000 maxblocks   
+    pass  1:          844.0 KBps in 30.100 s
+    pass  2:          843.0 KBps in 30.100 s
+    pass  3:          851.0 KBps in 30.000 s
+Pipe Throughput                         
+    pass  1:        10787.5 lps in 10.073 s
+    pass  2:        11783.0 lps in 10.058 s
+    pass  3:        10736.6 lps in 10.059 s
+    pass  4:        10603.1 lps in 10.059 s
+    pass  5:        11910.9 lps in 10.051 s
+    pass  6:        12245.0 lps in 10.059 s
+    pass  7:        12256.7 lps in 10.058 s
+    pass  8:         8723.9 lps in 10.058 s
+    pass  9:        11498.0 lps in 10.058 s
+    pass 10:        10887.8 lps in 10.059 s
+Pipe-based Context Switching            
+    pass  1:         4426.8 lps in 10.106 s
+    pass  2:         4072.9 lps in 10.068 s
+    pass  3:         4209.1 lps in 10.069 s
+    pass  4:         4691.3 lps in 10.068 s
+    pass  5:         4306.3 lps in 10.071 s
+    pass  6:         4391.0 lps in 10.056 s
+    pass  7:         4210.4 lps in 10.068 s
+    pass  8:         4017.9 lps in 10.068 s
+    pass  9:         3856.0 lps in 10.068 s
+    pass 10:         4490.5 lps in 10.069 s
+Process Creation                        
+    pass  1:           84.4 lps in 30.078 s
+    pass  2:           83.9 lps in 30.065 s
+    pass  3:           85.9 lps in 30.062 s
+Shell Scripts (1 concurrent)            
+    pass  1:           68.5 lpm in 60.459 s
+    pass  2:           68.4 lpm in 60.550 s
+    pass  3:           68.0 lpm in 60.892 s
+Shell Scripts (8 concurrent)            
+    pass  1:            8.7 lpm in 61.725 s
+    pass  2:            8.9 lpm in 60.406 s
+    pass  3:            8.9 lpm in 60.391 s
+System Call Overhead                    
+    pass  1:        22336.5 lps in 10.082 s
+    pass  2:        22375.6 lps in 10.058 s
+    pass  3:        20641.1 lps in 10.058 s
+    pass  4:        20691.5 lps in 10.058 s
+    pass  5:        22360.9 lps in 10.058 s
+    pass  6:        20671.0 lps in 10.058 s
+    pass  7:        22422.6 lps in 10.058 s
+    pass  8:        22334.4 lps in 10.058 s
+    pass  9:        22405.5 lps in 10.058 s
+    pass 10:        22424.8 lps in 10.058 s
+
+Benchmark Run                                     Score Passes
+Dhrystone 2 using register variables            96609.6 lps   (7)
+Double-Precision Whetstone                         36.1 MWIPS (7)
+Execl Throughput                                   39.0 lps   (2)
+File Copy 1024 bufsize 2000 maxblocks             247.5 KBps  (2)
+File Copy 256 bufsize 500 maxblocks               224.0 KBps  (2)
+File Copy 4096 bufsize 8000 maxblocks             847.5 KBps  (2)
+Pipe Throughput                                 11610.7 lps   (7)
+Pipe-based Context Switching                     4386.5 lps   (7)
+Process Creation                                   85.1 lps   (2)
+Shell Scripts (1 concurrent)                       68.4 lpm   (2)
+Shell Scripts (8 concurrent)                        8.9 lpm   (2)
+System Call Overhead                            22380.0 lps   (7)
+
+System Benchmarks Index Values             BASELINE     RESULT    INDEX
+Dhrystone 2 using register variables       116700.0    96609.6      8.3
+Double-Precision Whetstone                     55.0       36.1      6.6
+Execl Throughput                               43.0       39.0      9.1
+File Copy 1024 bufsize 2000 maxblocks        3960.0      247.5      0.6
+File Copy 256 bufsize 500 maxblocks          1655.0      224.0      1.4
+File Copy 4096 bufsize 8000 maxblocks        5800.0      847.5      1.5
+Pipe Throughput                             12440.0    11610.7      9.3
+Pipe-based Context Switching                 4000.0     4386.5     11.0
+Process Creation                              126.0       85.1      6.8
+Shell Scripts (1 concurrent)                   42.4       68.4     16.1
+Shell Scripts (8 concurrent)                    6.0        8.9     14.9
+System Call Overhead                        15000.0    22380.0     14.9
+                                                               ========
+System Benchmarks Index Score                                       5.8

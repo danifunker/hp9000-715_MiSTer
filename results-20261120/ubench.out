@@ -1,0 +1,151 @@
+UnixBench 6.0.1-portable
+System: HP-UX B.10.20; 9000/715; PA-RISC 1.1; 64.0 MHz; 1 CPU
+Build:  PA-RISC 1.1 generic (scheduled for the PA-7000), HP C
+
+Dhrystone 2 using register variables    
+    pass  1:       100681.4 lps in 10.007 s
+    pass  2:       101087.7 lps in 10.010 s
+    pass  3:       101140.8 lps in 10.009 s
+    pass  4:       101069.3 lps in 10.009 s
+    pass  5:       101050.7 lps in 10.010 s
+    pass  6:       101077.8 lps in 10.009 s
+    pass  7:       101103.4 lps in 10.010 s
+    pass  8:       100039.3 lps in 10.010 s
+    pass  9:       100999.1 lps in 10.009 s
+    pass 10:       100956.0 lps in 10.009 s
+Double-Precision Whetstone              N1 floating point     -1.12398255667391900        18.651              0.036
+N2 floating point     -1.12187079889284420        10.752              0.438
+N3 if then else        1.00000000000000000                  34.606    0.105
+N4 fixed point        12.00000000000000000                  13.961    0.790
+N5 sin,cos etc.        0.49902937281518261                   1.202    2.422
+N6 floating point      0.99999987890802811         4.713              4.006
+N7 assignments         3.00000000000000000                  14.569    0.444
+N8 exp,sqrt etc.       0.75100163018458366                   0.791    1.647
+
+    pass  1:           35.4 MWIPS in 9.886 sN1 floating point     -1.12398255667391900        18.587              0.036
+N2 floating point     -1.12187079889284420        10.811              0.435
+N3 if then else        1.00000000000000000                  34.567    0.105
+N4 fixed point        12.00000000000000000                  13.949    0.790
+N5 sin,cos etc.        0.49902937281518261                   1.200    2.427
+N6 floating point      0.99999987890802811         4.795              3.937
+N7 assignments         3.00000000000000000                  14.599    0.443
+N8 exp,sqrt etc.       0.75100163018458366                   0.788    1.653
+
+    pass  2:           35.6 MWIPS in 9.826 sN1 floating point     -1.12398255667391900        18.625              0.036
+N2 floating point     -1.12187079889284420        10.902              0.431
+N3 if then else        1.00000000000000000                  34.577    0.105
+N4 fixed point        12.00000000000000000                  13.879    0.794
+N5 sin,cos etc.        0.49902937281518261                   1.201    2.424
+N6 floating point      0.99999987890802811         4.781              3.949
+N7 assignments         3.00000000000000000                  14.644    0.442
+N8 exp,sqrt etc.       0.75100163018458366                   0.789    1.649
+
+    pass  3:           35.6 MWIPS in 9.831 sN1 floating point     -1.12398255667391900        18.393              0.035
+N2 floating point     -1.12187079889284420        11.074              0.413
+N3 if then else        1.00000000000000000                  34.626    0.102
+N4 fixed point        12.00000000000000000                  13.956    0.767
+N5 sin,cos etc.        0.49902937281518261                   1.203    2.351
+N6 floating point      0.99999987890802811         4.770              3.844
+N7 assignments         3.00000000000000000                  14.635    0.429
+N8 exp,sqrt etc.       0.75100163018458366                   0.787    1.607
+
+    pass  4:           35.6 MWIPS in 9.549 sN1 floating point     -1.12398255667391900        18.654              0.036
+N2 floating point     -1.12187079889284420        10.895              0.432
+N3 if then else        1.00000000000000000                  34.246    0.106
+N4 fixed point        12.00000000000000000                  13.945    0.791
+N5 sin,cos etc.        0.49902937281518261                   1.200    2.426
+N6 floating point      0.99999987890802811         4.785              3.945
+N7 assignments         3.00000000000000000                  14.560    0.444
+N8 exp,sqrt etc.       0.75100163018458366                   0.791    1.647
+
+    pass  5:           35.6 MWIPS in 9.827 sN1 floating point     -1.12398255667391900        18.649              0.036
+N2 floating point     -1.12187079889284420        10.846              0.434
+N3 if then else        1.00000000000000000                  32.708    0.111
+N4 fixed point        12.00000000000000000                  13.960    0.790
+N5 sin,cos etc.        0.49902937281518261                   1.203    2.421
+N6 floating point      0.99999987890802811         4.712              4.007
+N7 assignments         3.00000000000000000                  14.628    0.442
+N8 exp,sqrt etc.       0.75100163018458366                   0.790    1.648
+
+    pass  6:           35.4 MWIPS in 9.889 sN1 floating point     -1.12398255667391900        18.020              0.037
+N2 floating point     -1.12187079889284420        11.111              0.423
+N3 if then else        1.00000000000000000                  34.527    0.105
+N4 fixed point        12.00000000000000000                  13.946    0.791
+N5 sin,cos etc.        0.49902937281518261                   1.201    2.425
+N6 floating point      0.99999987890802811         4.796              3.937
+N7 assignments         3.00000000000000000                  14.646    0.442
+N8 exp,sqrt etc.       0.75100163018458366                   0.787    1.654
+
+    pass  7:           35.7 MWIPS in 9.813 sN1 floating point     -1.12398255667391900        18.618              0.036
+N2 floating point     -1.12187079889284420        10.904              0.431
+N3 if then else        1.00000000000000000                  34.534    0.105
+N4 fixed point        12.00000000000000000                  13.891    0.794
+N5 sin,cos etc.        0.49902937281518261                   1.203    2.421
+N6 floating point      0.99999987890802811         4.781              3.948
+N7 assignments         3.00000000000000000                  14.643    0.442
+N8 exp,sqrt etc.       0.75100163018458366                   0.789    1.651
+
+    pass  8:           35.6 MWIPS in 9.828 sN1 floating point     -1.12398255667391900        18.349              0.035
+N2 floating point     -1.12187079889284420        11.036              0.402
+N3 if then else        1.00000000000000000                  34.579    0.099
+N4 fixed point        12.00000000000000000                  13.952    0.745
+N5 sin,cos etc.        0.49902937281518261                   1.204    2.280
+N6 floating point      0.99999987890802811         4.766              3.735
+N7 assignments         3.00000000000000000                  14.616    0.417
+N8 exp,sqrt etc.       0.75100163018458366                   0.788    1.558
+
+    pass  9:           35.6 MWIPS in 9.271 sN1 floating point     -1.12398255667391900        18.598              0.036
+N2 floating point     -1.12187079889284420        11.023              0.427
+N3 if then else        1.00000000000000000                  34.633    0.105
+N4 fixed point        12.00000000000000000                  13.942    0.791
+N5 sin,cos etc.        0.49902937281518261                   1.203    2.420
+N6 floating point      0.99999987890802811         4.787              3.944
+N7 assignments         3.00000000000000000                  14.337    0.451
+N8 exp,sqrt etc.       0.75100163018458366                   0.790    1.648
+
+    pass 10:           35.6 MWIPS in 9.822 s
+Arithoh                                 
+    pass  1:      4396606.2 lps in 10.005 s
+    pass  2:      4494773.3 lps in 10.010 s
+    pass  3:      4496127.0 lps in 10.010 s
+Arithmetic Test (short)                 
+    pass  1:         8741.5 lps in 10.009 s
+    pass  2:         9350.5 lps in 10.010 s
+    pass  3:         9359.8 lps in 10.010 s
+Arithmetic Test (int)                   
+    pass  1:         9064.5 lps in 10.009 s
+    pass  2:         9080.2 lps in 10.010 s
+    pass  3:         9076.0 lps in 10.010 s
+Arithmetic Test (long)                  
+    pass  1:         9074.6 lps in 10.009 s
+    pass  2:         9084.6 lps in 10.010 s
+    pass  3:         9089.9 lps in 10.010 s
+Arithmetic Test (float)                 
+    pass  1:        21744.4 lps in 10.009 s
+    pass  2:        21770.6 lps in 10.010 s
+    pass  3:        21765.4 lps in 10.010 s
+Arithmetic Test (double)                
+    pass  1:        14664.9 lps in 10.009 s
+    pass  2:        14195.2 lps in 10.010 s
+    pass  3:        14664.4 lps in 10.009 s
+Recursion Test -- Tower of Hanoi        
+    pass  1:         1634.3 lps in 20.009 s
+    pass  2:         1632.4 lps in 20.010 s
+    pass  3:         1636.3 lps in 20.009 s
+
+Benchmark Run                                     Score Passes
+Dhrystone 2 using register variables           101075.5 lps   (7)
+Double-Precision Whetstone                         35.6 MWIPS (7)
+Arithoh                                       4495450.1 lps   (2)
+Arithmetic Test (short)                          9355.1 lps   (2)
+Arithmetic Test (int)                            9078.1 lps   (2)
+Arithmetic Test (long)                           9087.2 lps   (2)
+Arithmetic Test (float)                         21768.0 lps   (2)
+Arithmetic Test (double)                        14664.7 lps   (2)
+Recursion Test -- Tower of Hanoi                 1635.3 lps   (2)
+
+System Benchmarks Index Values             BASELINE     RESULT    INDEX
+Dhrystone 2 using register variables       116700.0   101075.5      8.7
+Double-Precision Whetstone                     55.0       35.6      6.5
+                                                               ========
+Partial Index (2 of 12 index tests)                                 7.5

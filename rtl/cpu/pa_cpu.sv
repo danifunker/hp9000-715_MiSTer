@@ -76,6 +76,8 @@ module pa_cpu
     logic [19:0] ic_f1_rpn, ic_fill_rpn, ic_op_rpn, dc_m_rpn, dc_st_rpn, dc_op_rpn;
     logic        dc_st_fwd, psw_c, f2_itlb, f2_imp;
     logic [2:0]  f2_type;
+    logic        f2_btb, btb_we, btb_wv;
+    logic [31:0] f2_bt, btb_wpc, btb_wt;
     logic [127:0] dc_op_rd2;
     logic [63:0]  dc_op_dw;
     logic [4:0]   dc_m_hash;
@@ -89,9 +91,11 @@ module pa_cpu
     logic [6:0]  tlb_lk_ar;
     logic [14:0] tlb_lk_aid;
     tlb_op_e     tlb_op;
-    logic [31:0] tlb_op_off, tlb_op_gr;
+    logic [31:0] tlb_op_off, tlb_op_gr, tlb_op_gr2;
     logic        it_req, it_ack, it_hit;
-    logic        fp_issue, fp_ld_we, fp_st_commit, fp_busy, fp_t;
+    logic        fp_issue, fp_ld_we, fp_st_commit, fp_t;
+    logic        fp_adv, fp_kill, fp_d_fpop, fp_d_ftest, fp_d_fp, fp_d_adv, fp_d_wait, fp_e_fpop, fp_e_fpld, fp_w_hold, fp_t_set;
+    logic [31:0] fp_d_insn, fp_e_insn, fp_m_insn;
     logic [31:0] fp_insn, fpsr;
     logic        fp_st_dbl;
     logic [63:0] fp_ld_data, fp_st_data;
@@ -114,7 +118,7 @@ module pa_cpu
     logic        redir, redir_kill_all, ilab_inval, redir_new_space;
     logic [31:0] redir_target, redir_back, redir_slot_e, redir_slot_d;
     logic        redir_from_e, redir_slot_in_d, redir_d, ic_lk_drop;
-    logic [31:0] redir_d_target;
+    logic [31:0] redir_d_target, redir_tp4, redir_d_tp4, redir_d_tp8;
     logic [15:0] redir_space, redir_back_space;
     logic        f_req, f_beat, f_done, f_err;
     logic [31:0] f_addr;
@@ -134,9 +138,11 @@ module pa_cpu
         .redir_space(redir_space), .redir_back_space(redir_back_space), .redir_new_space(redir_new_space),
         .redir_slot_e(redir_slot_e), .redir_slot_d(redir_slot_d), .redir_from_e(redir_from_e), .redir_slot_in_d(redir_slot_in_d),
         .redir_d(redir_d), .redir_d_target(redir_d_target),
+        .redir_tp4(redir_tp4), .redir_d_tp4(redir_d_tp4), .redir_d_tp8(redir_d_tp8),
         .f2_valid(f2_valid), .f2_insn(f2_insn), .f2_iaoq_f(f2_iaoq_f), .f2_iaoq_b(f2_iaoq_b),
         .f2_iasq_f(f2_iasq_f), .f2_iasq_b(f2_iasq_b), .f2_err(f2_err), .f2_perr(f2_perr),
         .f2_itlb(f2_itlb), .f2_imp(f2_imp), .f2_type(f2_type),
+        .f2_btb(f2_btb), .f2_bt(f2_bt), .btb_we(btb_we), .btb_wv(btb_wv), .btb_wpc(btb_wpc), .btb_wt(btb_wt),
         .ic_lk_en(ic_lk_en), .ic_lk_addr(ic_lk_addr), .ic_lk_hash(ic_lk_hash), .ic_f1_addr(ic_f1_addr), .ic_f1_rpn(ic_f1_rpn),
         .ic_lk_valid(ic_lk_valid), .ic_lk_drop(ic_lk_drop), .ic_busy(ic_busy),
         .ic_word(ic_word), .ic_hit(ic_hit), .ic_perr(ic_perr), .ic_fill_req(ic_fill_req),
@@ -177,13 +183,14 @@ module pa_cpu
         .lk_use(tlb_lk_use), .pid(pid_regs), .lk_hit(tlb_lk_hit), .lk_rpn(tlb_lk_rpn),
         .lk_ar(tlb_lk_ar), .lk_aid(tlb_lk_aid), .lk_pid_rd(tlb_lk_pid_rd), .lk_pid_wr(tlb_lk_pid_wr),
         .lk_t(tlb_lk_t), .lk_d(tlb_lk_d), .lk_b(tlb_lk_b), .lk_u(tlb_lk_u),
-        .op_req(tlb_op_req), .op(tlb_op), .op_space(tlb_op_space), .op_off(tlb_op_off), .op_gr(tlb_op_gr),
+        .op_req(tlb_op_req), .op(tlb_op), .op_space(tlb_op_space), .op_off(tlb_op_off), .op_gr(tlb_op_gr), .op_gr2(tlb_op_gr2),
         .op_done(tlb_op_done), .op_accept(tlb_op_accept), .op_cam(tlb_op_cam));
 
     pa_core #(.CPU_REVISION(CPU_REVISION)) u_core (
         .clk(clk), .rst_n(rst_n),
         .f2_valid(f2_valid), .f2_insn(f2_insn), .f2_iaoq_f(f2_iaoq_f), .f2_iaoq_b(f2_iaoq_b),
         .f2_iasq_f(f2_iasq_f), .f2_iasq_b(f2_iasq_b), .f2_err(f2_err), .f2_perr(f2_perr),
+        .f2_btb(f2_btb), .f2_bt(f2_bt), .btb_we(btb_we), .btb_wv(btb_wv), .btb_wpc(btb_wpc), .btb_wt(btb_wt),
         .f2_itlb(f2_itlb), .f2_imp(f2_imp), .f2_type(f2_type), .psw_c_o(psw_c), .ihash_o(ihash), .dr8_o(dr8),
         .adv_f2(adv_f2), .drained(drained), .uib_inval(uib_inval),
         .tlb_lk_space(tlb_lk_space), .tlb_lk_vpn(tlb_lk_vpn), .tlb_lk_load(tlb_lk_load), .tlb_lk_tag_r(tlb_lk_tag_r), .tlb_op_accept(tlb_op_accept),
@@ -191,9 +198,12 @@ module pa_cpu
         .tlb_lk_rpn(tlb_lk_rpn), .tlb_lk_ar(tlb_lk_ar), .tlb_lk_aid(tlb_lk_aid), .tlb_lk_t(tlb_lk_t),
         .tlb_lk_d(tlb_lk_d), .tlb_lk_b(tlb_lk_b), .tlb_lk_u(tlb_lk_u),
         .tlb_op_req(tlb_op_req), .tlb_op(tlb_op), .tlb_op_space(tlb_op_space), .tlb_op_off(tlb_op_off),
-        .tlb_op_gr(tlb_op_gr), .tlb_op_done(tlb_op_done), .tlb_op_cam(tlb_op_cam),
-        .fp_issue(fp_issue), .fp_insn(fp_insn), .fp_st_dbl(fp_st_dbl), .fp_ld_we(fp_ld_we), .fp_ld_data(fp_ld_data),
-        .fp_st_commit(fp_st_commit), .fp_st_data(fp_st_data), .fp_busy(fp_busy), .fp_t(fp_t), .fpsr(fpsr),
+        .tlb_op_gr(tlb_op_gr), .tlb_op_gr2(tlb_op_gr2), .tlb_op_done(tlb_op_done), .tlb_op_cam(tlb_op_cam),
+        .fp_issue(fp_issue), .fp_insn(fp_insn), .fp_st_dbl(fp_st_dbl), .fp_m_insn(fp_m_insn), .fp_ld_we(fp_ld_we), .fp_ld_data(fp_ld_data),
+        .fp_st_commit(fp_st_commit), .fp_st_data(fp_st_data), .fp_t(fp_t), .fpsr(fpsr),
+        .fp_adv(fp_adv), .fp_kill(fp_kill), .fp_d_insn(fp_d_insn), .fp_d_fpop(fp_d_fpop), .fp_d_ftest(fp_d_ftest),
+        .fp_d_fp(fp_d_fp), .fp_d_adv(fp_d_adv), .fp_d_wait(fp_d_wait), .fp_e_fpop(fp_e_fpop), .fp_e_fpld(fp_e_fpld), .fp_e_insn(fp_e_insn),
+        .fp_w_hold(fp_w_hold), .fp_t_set(fp_t_set),
         .it_req(it_req), .it_space(it_space), .it_vpn(it_vpn), .it_ack(it_ack), .it_hit(it_hit), .it_rpn(it_rpn),
         .it_xok(it_xok), .it_type(it_type),
         .dc_ready(dc_ready), .dc_lk_en(dc_lk_en), .dc_lk_addr(dc_lk_addr), .dc_m_addr(dc_m_addr),
@@ -213,8 +223,9 @@ module pa_cpu
         .redir_space(redir_space), .redir_back_space(redir_back_space), .redir_new_space(redir_new_space),
         .redir_slot_e(redir_slot_e), .redir_slot_d(redir_slot_d), .redir_from_e(redir_from_e), .redir_slot_in_d(redir_slot_in_d),
         .redir_d(redir_d), .redir_d_target(redir_d_target),
+        .redir_tp4(redir_tp4), .redir_d_tp4(redir_d_tp4), .redir_d_tp8(redir_d_tp8),
         .d_req(d_req), .d_we(d_we), .d_addr(d_addr), .d_be(d_be), .d_wdata(d_wdata), .d_rclr(d_rclr),
-        .d_ack(d_ack), .d_err(d_err), .d_rdata(d_rdata), .sb_empty(sb_empty), .sb_err(sb_err),
+        .d_ack(d_ack), .d_err(d_err), .d_rdata(d_rdata), .sb_empty(sb_empty), .sb_valid(sb_valid), .sb_err(sb_err),
         .eir_set(eir_set), .eir_num(eir_num), .toc_req(toc_req), .hpmc_req(hpmc_req), .lpmc_req(lpmc_req),
         .powerfail(powerfail), .soft_pwr_n(soft_pwr_n), .cfg_tq(cfg_tq), .cfg_tr(cfg_tr), .cfg_td(cfg_td),
         .dbg_retire(dbg_retire), .dbg_nullified(dbg_nullified), .dbg_iaoq_f(dbg_iaoq_f), .dbg_iaoq_b(dbg_iaoq_b),
@@ -235,10 +246,20 @@ module pa_cpu
         end
     end
 
+    // The FP unit. The default runs operations beside the pipeline (pa_fpunit +
+    // pa_fpdp: three times the FP throughput; docs/design/cpu-timing.md 10-11);
+    // PA_FPU_SEQ selects the sequential one of build 65 (pa_fpunit_seq: an operation
+    // is issued when its instruction commits). Both have the same ports.
+`ifndef PA_FPU_SEQ
     pa_fpunit u_fpu (
-        .clk(clk), .rst_n(rst_n),
-        .issue(fp_issue), .insn(fp_insn), .st_dbl(fp_st_dbl), .ld_we(fp_ld_we), .ld_data(fp_ld_data),
-        .st_commit(fp_st_commit), .st_data(fp_st_data), .busy(fp_busy), .fpsr_t(fp_t), .fpsr_o(fpsr));
+`else
+    pa_fpunit_seq u_fpu (
+`endif
+        .clk(clk), .rst_n(rst_n), .adv(fp_adv), .kill(fp_kill),
+        .d_insn(fp_d_insn), .d_fpop(fp_d_fpop), .d_ftest(fp_d_ftest), .d_fp(fp_d_fp), .d_adv(fp_d_adv), .f2_insn(f2_insn), .d_wait(fp_d_wait),
+        .e_fpop(fp_e_fpop), .e_fpld(fp_e_fpld), .e_insn(fp_e_insn),
+        .issue(fp_issue), .insn(fp_insn), .m_insn(fp_m_insn), .m_st_dbl(fp_st_dbl), .ld_we(fp_ld_we), .ld_data(fp_ld_data),
+        .st_commit(fp_st_commit), .st_data(fp_st_data), .w_hold(fp_w_hold), .t_set(fp_t_set), .fpsr_t(fp_t), .fpsr_o(fpsr));
 
     pa_biu u_biu (
         .clk(clk), .rst_n(rst_n),

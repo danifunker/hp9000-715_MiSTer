@@ -263,7 +263,7 @@ module pa_dcache
                     end
                     default: st <= S_DONE;               // DC_WDT
                 endcase
-                S_RD2: begin op_rd2[63:0] <= d_q[63:0]; st <= S_DONE; end
+                S_RD2: begin op_rd2[63:0] <= d_q[63:0]; st <= S_IDLE; op_done <= 1'b1; end   // done with the second doubleword
                 // victim write-back: read the four doublewords, then send them
                 S_WBRD: begin
                     // d_q holds doubleword cnt-1 (the address was applied a cycle earlier)

@@ -55,7 +55,8 @@ static void dump_tlb(unsigned long long t) {
 	        (unsigned long long)TLB_(valid), (unsigned long long)TLB_(lockout), (unsigned long long)TLB_(lockin),
 	        (unsigned long long)TLB_(used));
 	for (int i = 0; i < 64; i++) {
-		unsigned long long tg = TLB_(tag)[i], py = TLB_(pay)[i];
+		unsigned long long tg = TLB_(tag)[i];
+		unsigned long long py = ((unsigned long long)TLB_(rpn)[i] << 26) | (i < 32 ? TLB_(prot_lo)[i] : TLB_(prot_hi)[i - 32]);
 		fprintf(stderr, "  e%02d %c%c sp %04llx vpn %05llx rpn %05llx ar %02llx aid %04llx tdbu %llx\n", i,
 		        ((TLB_(valid) >> i) & 1) ? 'V' : '-', ((TLB_(lockout) >> i) & 1) ? 'L' : '-', tg >> 20, tg & 0xFFFFF,
 		        py >> 26, (py >> 19) & 0x7F, (py >> 4) & 0x7FFF, py & 0xF);
@@ -87,9 +88,9 @@ static void wtrace_line(unsigned long long t) {
 		        top->rootp->emu__DOT__u_hp715__DOT__u_cpu__DOT__dc_op_rd2[3], top->rootp->emu__DOT__u_hp715__DOT__u_cpu__DOT__dc_op_rd2[2], top->rootp->emu__DOT__u_hp715__DOT__u_cpu__DOT__dc_op_rd2[1], top->rootp->emu__DOT__u_hp715__DOT__u_cpu__DOT__dc_op_rd2[0],
 		        CORE_(w_cr28_we), CORE_(w_cr28_val), CORE_(tr)[4], CORE_(dr24), CORE_(dr25));
 }
-// --fptrace: the FP unit's events (pa_fpunit): every FP operation issued at W
-// commit with the FPSR before it, the operands the engine starts from, its
-// result and the FPSR afterwards, every FP load's data and every FP store's
+// --fptrace: the FP unit's events (pa_fpunit): every FP operation committed in
+// W with the FPSR before it (the next line's FPSR shows the flags, a store
+// the result), every FP load's data and every FP store's
 #define FPU_(x) top->rootp->emu__DOT__u_hp715__DOT__u_cpu__DOT__u_fpu__DOT__##x
 static void fptrace_line(unsigned long long t) {
 	unsigned insn = CORE_(w_insn), op = insn >> 26;
@@ -97,20 +98,13 @@ static void fptrace_line(unsigned long long t) {
 	bool is_fp = op == 0x0C || op == 0x0E || op == 0x06 || op == 0x26;
 	bool is_fpm = op == 0x09 || op == 0x0B;
 	if (commit && is_fp)
-		fprintf(stderr, "%12llu FP issue  pc %08x insn %08x fpsr %08x\n", t, CORE_(w_iaoq_f), insn, FPU_(fpsr));
+		fprintf(stderr, "%12llu FP commit pc %08x insn %08x fpsr %08x\n", t, CORE_(w_iaoq_f), insn, FPU_(fpsr));
 	if (commit && is_fpm && !(insn & 0x200))
 		fprintf(stderr, "%12llu FP load   pc %08x insn %08x data %016llx ea %08x\n", t, CORE_(w_iaoq_f), insn,
 		        (unsigned long long)CORE_(w_ld), CORE_(w_ea));
 	if (commit && is_fpm && (insn & 0x200))
 		fprintf(stderr, "%12llu FP store  pc %08x insn %08x data %016llx ea %08x\n", t, CORE_(w_iaoq_f), insn,
 		        (unsigned long long)top->rootp->emu__DOT__u_hp715__DOT__u_cpu__DOT__fp_st_data, CORE_(w_ea));
-	if (FPU_(start_r))
-		fprintf(stderr, "%12llu FP start  op %d sgl %d a %016llx b %016llx cond %d\n", t, FPU_(hold_op), FPU_(hold_sgl),
-		        (unsigned long long)FPU_(hold_a), (unsigned long long)FPU_(hold_b), FPU_(hold_cond));
-	if (FPU_(eng_done))
-		fprintf(stderr, "%12llu FP done   result %016llx we %d cmp %d flags %02x unimpl %d st %d fpsr %08x\n", t,
-		        (unsigned long long)FPU_(eng_result), FPU_(eng_we), FPU_(eng_cmp), FPU_(eng_flags), FPU_(eng_unimpl),
-		        FPU_(st), FPU_(fpsr));
 }
 // --memdump CYCLE ADDR LEN FILE: the ideal RAM array (64-bit words, byte 0 of
 // a doubleword in bits 63:56) written out big-endian as the CPU sees it

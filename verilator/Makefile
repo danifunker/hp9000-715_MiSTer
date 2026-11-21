@@ -117,7 +117,16 @@ tb_fpu: obj_dir_tb/fp_vectors.txt obj_dir_tb/fpmodel_vectors.txt
 	./obj_dir_tb/tb_fpu obj_dir_tb/fp_vectors.txt
 	./obj_dir_tb/tb_fpu obj_dir_tb/fpmodel_vectors.txt
 
-.PHONY: tb_fpu
+# the same vectors through the pipelined datapath (pa_fpdp, one operation at a
+# time behind tb/pa_fpdp_one.sv, which has the engine's ports)
+tb_fpdp: obj_dir_tb/fp_vectors.txt obj_dir_tb/fpmodel_vectors.txt
+	@mkdir -p obj_dir_tb/fpdp
+	$(V) --cc --exe --build -j 0 -Wno-fatal -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL --Mdir obj_dir_tb/fpdp -O3 \
+		--top-module pa_fpu -o tb_fpdp $(RTL)/cpu/pa_pkg.sv $(RTL)/cpu/pa_fpdp.sv tb/pa_fpdp_one.sv $(abspath tb/tb_fpu.cpp)
+	./obj_dir_tb/fpdp/tb_fpdp obj_dir_tb/fp_vectors.txt
+	./obj_dir_tb/fpdp/tb_fpdp obj_dir_tb/fpmodel_vectors.txt
+
+.PHONY: tb_fpu tb_fpdp
 
 obj_dir_tb/max1_vectors.txt: $(CPUT)/unit_vectors.py $(CPUT)/model.py
 	@mkdir -p obj_dir_tb
@@ -199,24 +208,27 @@ tb_fdc:
 # CPU test ROMs on the RTL core (verilator/cputest): `make cputest SUITE=alu1`
 # runs tests/cpu/build/<suite>.bin and checks the log with compare.py.
 # CORE=seq runs the sequential bring-up core, CORE=pipe (default) the
-# pipelined pa_cpu; the binaries live in obj_dir_ct/$(CORE).
+# pipelined pa_cpu as it is built, CORE=pipeseq the pipelined pa_cpu with the
+# sequential FP unit of build 65 (PA_FPU_SEQ); the binaries live in obj_dir_ct/$(CORE).
 CPU_PIPE_RTL = $(RTL)/cpu/pa_pkg.sv $(RTL)/cpu/pa_decode.sv $(RTL)/cpu/pa_alu.sv $(RTL)/cpu/pa_shift.sv \
 	$(RTL)/cpu/pa_max1.sv $(RTL)/cpu/pa_ldst.sv $(RTL)/cpu/pa_regfile.sv $(RTL)/cpu/pa_cr16.sv \
 	$(RTL)/cpu/pa_biu.sv $(RTL)/cpu/pa_fetch.sv $(RTL)/cpu/pa_core.sv $(RTL)/cpu/pa_cpu.sv \
 	$(RTL)/cpu/pa_cache_ram.sv $(RTL)/cpu/pa_dcache.sv $(RTL)/cpu/pa_icache.sv $(RTL)/cpu/pa_tlb.sv \
-	$(RTL)/cpu/pa_fpu.sv $(RTL)/cpu/pa_fpunit.sv
+	$(RTL)/cpu/pa_fpu.sv $(RTL)/cpu/pa_fpunit_seq.sv $(RTL)/cpu/pa_fpdp.sv $(RTL)/cpu/pa_fpunit.sv
 CPU_RTL = $(CPU_PIPE_RTL) $(RTL)/cpu/pa_core_seq.sv
 CT_RTL = $(CPU_RTL) cputest/cputest_top.sv
 CORE ?= pipe
 CT_PIPE_seq = 0
 CT_PIPE_pipe = 1
+CT_PIPE_pipeseq = 1
+CT_DEF_pipeseq = -DPA_FPU_SEQ
 CT_EXE = obj_dir_ct/$(CORE)/Vcputest_top
 SUITE ?= alu1
 
 obj_dir_ct/%/Vcputest_top: $(CT_RTL) cputest/tb_cputest.cpp
 	$(V) --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL \
 		-Wno-UNUSEDPARAM -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC --x-assign fast --x-initial fast \
-		-GPIPE=$(CT_PIPE_$*) \
+		-GPIPE=$(CT_PIPE_$*) $(CT_DEF_$*) \
 		--Mdir obj_dir_ct/$* --top-module cputest_top -o Vcputest_top $(CT_RTL) $(abspath cputest/tb_cputest.cpp)
 
 obj_dir_ct/%.hex: $(CPUT)/build/%.bin

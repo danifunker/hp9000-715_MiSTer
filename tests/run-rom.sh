@@ -22,9 +22,11 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 V="$ROOT/verilator"
-SIM="$V/obj_dir_rom/Vemu"
+# FPU=seq: the machine with the sequential FP unit of build 65 (PA_FPU_SEQ), built in obj_dir_rom_seq
+if [ "${FPU:-pipe}" = seq ]; then RD=obj_dir_rom_seq; export ROMSIM_DIR=$RD ROMSIM_EXTRA=+define+PA_FPU_SEQ=1; else RD=obj_dir_rom; fi
+SIM="$V/$RD/Vemu"
 ROM="${ROM:-$ROOT/roms/hp715_pdc_rev1.6.bin}"
-OUTDIR="$V/obj_dir_rom"
+OUTDIR="$V/$RD"
 LOG="$OUTDIR/rom-console.txt"
 MAXC="${MAXC:-400000000}"
 

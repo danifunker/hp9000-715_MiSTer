@@ -1,0 +1,81 @@
+UnixBench 6.0.1-portable
+System: HP-UX B.10.20; 9000/715; PA-RISC 1.1; 64.0 MHz; 1 CPU
+Build:  PA-RISC 1.1 generic (scheduled for the PA-7000), HP C
+
+Dhrystone 2 using register variables    
+    pass  1:       110224.0 lps in 10.002 s
+    pass  2:       110505.7 lps in 10.009 s
+    pass  3:       110162.1 lps in 10.009 s
+Double-Precision Whetstone              N1 floating point     -1.12398255667391900        18.563              0.037
+N2 floating point     -1.12187079889284420        11.157              0.434
+N3 if then else        1.00000000000000000                  33.611    0.111
+N4 fixed point        12.00000000000000000                  13.779    0.823
+N5 sin,cos etc.        0.49902937281518261                   1.228    2.439
+N6 floating point      0.99999987890802811         4.891              3.970
+N7 assignments         3.00000000000000000                  14.583    0.456
+N8 exp,sqrt etc.       0.75100163018458366                   0.816    1.642
+
+    pass  1:           36.3 MWIPS in 9.911 sN1 floating point     -1.12398255667391900        18.652              0.037
+N2 floating point     -1.12187079889284420        11.024              0.439
+N3 if then else        1.00000000000000000                  34.684    0.107
+N4 fixed point        12.00000000000000000                  13.803    0.822
+N5 sin,cos etc.        0.49902937281518261                   1.230    2.436
+N6 floating point      0.99999987890802811         4.891              3.971
+N7 assignments         3.00000000000000000                  14.581    0.456
+N8 exp,sqrt etc.       0.75100163018458366                   0.820    1.632
+
+    pass  2:           36.4 MWIPS in 9.900 sN1 floating point     -1.12398255667391900        18.205              0.038
+N2 floating point     -1.12187079889284420        11.107              0.436
+N3 if then else        1.00000000000000000                  34.684    0.107
+N4 fixed point        12.00000000000000000                  13.626    0.832
+N5 sin,cos etc.        0.49902937281518261                   1.232    2.432
+N6 floating point      0.99999987890802811         4.907              3.957
+N7 assignments         3.00000000000000000                  14.494    0.459
+N8 exp,sqrt etc.       0.75100163018458366                   0.816    1.641
+
+    pass  3:           36.4 MWIPS in 9.902 s
+Arithoh                                 
+    pass  1:      4493446.5 lps in 10.010 s
+    pass  2:      4490555.5 lps in 10.009 s
+    pass  3:      4486664.7 lps in 10.009 s
+Arithmetic Test (short)                 
+    pass  1:         9333.0 lps in 10.009 s
+    pass  2:         9344.1 lps in 10.009 s
+    pass  3:         9345.1 lps in 10.009 s
+Arithmetic Test (int)                   
+    pass  1:         9075.7 lps in 10.009 s
+    pass  2:         9082.5 lps in 10.009 s
+    pass  3:         9071.1 lps in 10.009 s
+Arithmetic Test (long)                  
+    pass  1:         9078.6 lps in 10.009 s
+    pass  2:         9080.8 lps in 10.009 s
+    pass  3:         9070.0 lps in 10.009 s
+Arithmetic Test (float)                 
+    pass  1:        21694.8 lps in 10.009 s
+    pass  2:        21718.1 lps in 10.006 s
+    pass  3:        21714.5 lps in 10.009 s
+Arithmetic Test (double)                
+    pass  1:        14663.7 lps in 10.009 s
+    pass  2:        14654.1 lps in 10.009 s
+    pass  3:        14650.2 lps in 10.009 s
+Recursion Test -- Tower of Hanoi        
+    pass  1:         1632.9 lps in 20.009 s
+    pass  2:         1632.5 lps in 20.009 s
+    pass  3:         1632.8 lps in 20.009 s
+
+Benchmark Run                                     Score Passes
+Dhrystone 2 using register variables           110364.7 lps   (2)
+Double-Precision Whetstone                         36.4 MWIPS (2)
+Arithoh                                       4492000.8 lps   (2)
+Arithmetic Test (short)                          9344.6 lps   (2)
+Arithmetic Test (int)                            9079.1 lps   (2)
+Arithmetic Test (long)                           9079.7 lps   (2)
+Arithmetic Test (float)                         21716.3 lps   (2)
+Arithmetic Test (double)                        14658.9 lps   (2)
+Recursion Test -- Tower of Hanoi                 1632.9 lps   (2)
+
+System Benchmarks Index Values             BASELINE     RESULT    INDEX
+Dhrystone 2 using register variables       116700.0   110364.7      9.5
+Double-Precision Whetstone                     55.0       36.4      6.6
+                                                               ========
+Partial Index (2 of 12 index tests)                                 7.9

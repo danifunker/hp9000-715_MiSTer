@@ -4,8 +4,9 @@
 // diagnose control (replacement pointer, diagnostic and block inserts).
 //
 // Page entry: tag {space[15:0], vpn[19:0]} + lock-out, lock-in, E (valid),
-// used in flip-flops (compared every cycle); the payload {rpn, ar, aid,
-// t, d, b, u} in flip-flops too, selected by the one-hot hit. Block entry: all in
+// used in flip-flops (compared every cycle); the RPN in flip-flops too,
+// selected by the one-hot hit; the protection {ar, aid, t, d, b, u} in LUT
+// RAM, read by the hit's index (cpu-timing.md 11). Block entry: all in
 // flip-flops, VPN bits 6:12 (PA numbering) compared where the mask says so,
 // the RPN assembled from TRANS and the uncompared VPN bits. A page hit wins
 // over a block hit (software must not create both).
@@ -23,9 +24,11 @@
 //
 // Operations (W stage, one at a time, op_req held until op_done; one cycle
 // on the shared CAM, then the target walk): the
-// inserts (IxTLBA / IxTLBP and the fast forms, also used by the hardware
-// walker), PxTLB, PxTLBE. An insert may target several entries (every VPN
-// match plus the DR8 pointer); the engine walks them one per cycle.
+// inserts (IxTLBA / IxTLBP and the fast forms), PxTLB, PxTLBE. An insert may
+// target several entries (every VPN match plus the DR8 pointer); the engine
+// walks them one per cycle and reports `op_done` with the last. The hardware
+// walker's insert (TLB_INS_AP) is IxTLBA followed by IxTLBP of the same tag
+// in one operation, with the state those two leave (cpu-timing.md 10).
 module pa_tlb
     import pa_pkg::*;
 (
@@ -53,6 +56,7 @@ module pa_tlb
     input  logic [15:0] op_space,
     input  logic [31:0] op_off,         // the offset (vpn = [31:12]; block mask from bits 13:19)
     input  logic [31:0] op_gr,          // GR[r]: IxTLBA: rpn at bits 7:26; IxTLBP: ar 5:11, aid 16:30, t 2, d 3, b 4, u 12
+    input  logic [31:0] op_gr2,         // TLB_INS_AP: the protection word (op_gr is the address word)
     output logic        op_done,
     output logic        op_accept,      // the operation is accepted this cycle (its tag is compared instead)
     output logic        op_cam          // this cycle the registered match is the operation's: the lookup result is invalid
@@ -60,11 +64,22 @@ module pa_tlb
     // ---------------------------------------------------------------- page entries
     logic [35:0] tag [64];
     logic [63:0] lockout, lockin, valid, used;
-    // payload {rpn 20, ar 7, aid 15, t, d, b, u} in flip-flops, read through an
-    // AND-OR over the one-hot hit (no hit encoder, no RAM in the lookup path;
-    // cpu-timing.md 4.3 cut M3). The RPN is written by IxTLBA (which clears the
-    // protection), the protection by IxTLBP.
-    logic [45:0] pay [64];
+    // The RPN in flip-flops, read through an AND-OR over the one-hot hit (no RAM in
+    // front of the D-cache's tag compare; cpu-timing.md 4.3 cut M3). The protection
+    // {ar 7, aid 15, t, d, b, u} in LUT RAM (two 32-entry halves), read by the hit's
+    // index, which is encoded in M from the registered select: 1,664 flip-flops,
+    // their select and 64 four-way PID compares less (cpu-timing.md 11). The RPN is
+    // written by IxTLBA (which clears the protection), the protection by IxTLBP.
+    logic [19:0] rpn [64];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [25:0] prot_lo [32];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [25:0] prot_hi [32];
+    initial for (int i = 0; i < 32; i++) begin prot_lo[i] = 26'd0; prot_hi[i] = 26'd0; end
+    // Entries with the same tag (an insert writes every match and the DR8 pointer's
+    // entry) hold the same payload; `uniq` marks the lowest of them, the one that
+    // answers the lookup, so that the select is one-hot and its index exact. The
+    // used bits are set from the full hit as before.
+    logic [63:0] uniq;
+    logic        first;                 // the next entry an insert writes is its first
 
     // ---------------------------------------------------------------- block entries
     logic [15:0] b_space [8];
@@ -76,7 +91,7 @@ module pa_tlb
     logic [14:0] b_aid [8];
     logic [3:0]  b_flags [8];           // {t, d, b, u}
 
-    typedef enum logic [2:0] { S_IDLE, S_CAM, S_SELECT, S_WALK, S_DONE } st_e;
+    typedef enum logic [2:0] { S_IDLE, S_CAM, S_SELECT, S_WALK } st_e;
     st_e st;
     // the operation's tag, captured when the operation is accepted so the CAM
     // cycle (S_CAM) and the target walk start from flip-flops, not from the
@@ -103,8 +118,16 @@ module pa_tlb
     end
     // registered for M: the raw match (the operations' targets), the valid
     // entries hit (the payload select), the page hit and the block hit/index
-    wire [63:0] n_sel = n_match & valid;
-    logic [63:0] sel;
+    wire [63:0] n_hitv = n_match & valid;
+    wire [63:0] n_sel = n_hitv & uniq;
+    logic [63:0] sel, hitv;
+    // the selected entry's number, encoded in M from the registered one-hot select (the paths
+    // that leave the protection have room for it; in E it was the TLB's latest register)
+    logic [5:0]  idx;
+    always_comb begin
+        idx = 6'd0;
+        for (int i = 0; i < 64; i++) if (sel[i]) idx = idx | 6'(i);
+    end
     logic        pg_hit, b_hit;
     logic [2:0]  b_idx;
     logic [2:0]  n_bidx;
@@ -113,40 +136,41 @@ module pa_tlb
         for (int i = 0; i < 8; i++) if (n_bmatch[i]) n_bidx = n_bidx | 3'(i);
     end
     always_ff @(posedge clk) begin
-        if (!rst_n) begin match <= 64'd0; bmatch <= 8'd0; lk_tag_r <= 36'd0; sel <= 64'd0; pg_hit <= 1'b0; b_hit <= 1'b0; b_idx <= 3'd0; end
+        if (!rst_n) begin
+            match <= 64'd0; bmatch <= 8'd0; lk_tag_r <= 36'd0; sel <= 64'd0; pg_hit <= 1'b0; b_hit <= 1'b0; b_idx <= 3'd0;
+            hitv <= 64'd0;
+        end
         else if (op_accept || lk_load) begin
             match <= n_match; bmatch <= n_bmatch; lk_tag_r <= n_tag;
             sel <= n_sel; pg_hit <= |n_sel; b_hit <= |n_bmatch; b_idx <= n_bidx;
+            hitv <= n_hitv;
         end
     end
     wire [19:0] lk_vpn_r = lk_tag_r[19:0];
-    // PID match per entry, from registers only (the entry's access id against
-    // the four PID registers; id 0 is public): two more payload bits, so the
-    // check costs nothing after the payload select (cpu-timing.md 4.10)
-    logic [63:0] p_rd, p_wr;
+    // PID match: the hit entry's access id against the four PID registers (id 0 is
+    // public), behind the protection's read; the block entries' is worked out per
+    // entry from registers as before
     logic [7:0]  bp_rd, bp_wr;
     function automatic logic [1:0] pid_ok(input logic [14:0] aid);   // {rd, wr}
         pid_ok = (aid == 15'd0) ? 2'b11 : 2'b00;
         for (int k = 0; k < 4; k++)
             if (pid[k][15:1] == aid) begin pid_ok[1] = 1'b1; if (!pid[k][0]) pid_ok[0] = 1'b1; end
     endfunction
-    always_comb begin
-        for (int i = 0; i < 64; i++) {p_rd[i], p_wr[i]} = pid_ok(pay[i][18:4]);
+    always_comb
         for (int i = 0; i < 8; i++)  {bp_rd[i], bp_wr[i]} = pid_ok(b_aid[i]);
-    end
-    logic [47:0] pl_all;
+    logic [19:0] pl_rpn;
     always_comb begin
-        pl_all = 48'd0;
-        for (int i = 0; i < 64; i++) pl_all = pl_all | ({pay[i], p_rd[i], p_wr[i]} & {48{sel[i]}});
+        pl_rpn = 20'd0;
+        for (int i = 0; i < 64; i++) pl_rpn = pl_rpn | (rpn[i] & {20{sel[i]}});
     end
-    wire [19:0] pl_rpn = pl_all[47:28];
-    wire [25:0] pl = pl_all[27:2];
+    wire [25:0] pl = idx[5] ? prot_hi[idx[4:0]] : prot_lo[idx[4:0]];
+    wire [1:0]  pl_pid = pid_ok(pl[18:4]);
     wire [19:0] b_rpn = {b_trans[b_idx][12:7], (b_trans[b_idx][6:0] & b_mask[b_idx]) | (lk_vpn_r[13:7] & ~b_mask[b_idx]),
                          lk_vpn_r[6:0]};
     always_comb begin
         if (pg_hit) begin
             lk_hit = 1'b1; lk_rpn = pl_rpn; lk_ar = pl[25:19]; lk_aid = pl[18:4];
-            {lk_t, lk_d, lk_b, lk_u} = pl[3:0]; {lk_pid_rd, lk_pid_wr} = pl_all[1:0];
+            {lk_t, lk_d, lk_b, lk_u} = pl[3:0]; {lk_pid_rd, lk_pid_wr} = pl_pid;
         end else begin
             lk_hit = b_hit; lk_rpn = b_rpn; lk_ar = b_ar[b_idx]; lk_aid = b_aid[b_idx];
             {lk_t, lk_d, lk_b, lk_u} = b_flags[b_idx]; {lk_pid_rd, lk_pid_wr} = {bp_rd[b_idx], bp_wr[b_idx]};
@@ -181,32 +205,48 @@ module pa_tlb
     endfunction
     wire [6:0] low_inv = lowest(cand_inv), low_nru = lowest(cand_nru), low_any = lowest(cand_any);
 
-    wire is_ins_a = op == TLB_INS_A;
+    wire is_ins_ap = op == TLB_INS_AP;
+    wire is_ins_a = op == TLB_INS_A || is_ins_ap;      // the address part: tag, RPN, locks, the replacement
     wire is_ins_p = op == TLB_INS_P;
+    // IxTLBP after IxTLBA finds the entry only if the insert did not lock it out
+    wire ap_valid = is_ins_ap && !dr8_lockout;
+    wire [31:0] p_gr = is_ins_ap ? op_gr2 : op_gr;
+    wire [25:0] p_pay = {p_gr[26:20], p_gr[15:1], p_gr[29], p_gr[28], p_gr[27], p_gr[19]};
+    wire more_targets = |(targets & ~(64'd1 << cur));
     wire is_purge = op == TLB_PURGE;
     wire is_purge_all = is_purge_all_c;
     // the block entry is a target when DR8 selects block force-insert (with the page
     // force-insert and LRU inserts disabled)
     wire blk_sel = dr8_blk_en && dr8_force_dis && dr8_lru_dis;
 
+    // the protection's write: an insert's address part clears it (or writes it, in the
+    // walker's one-operation insert), IxTLBP writes it
+    wire        prot_we = st == S_WALK && any_target && (is_ins_a || is_ins_p);
+    wire [25:0] prot_wd = (is_ins_a && !ap_valid) ? 26'd0 : p_pay;
+    always_ff @(posedge clk) begin
+        if (rst_n && prot_we && !cur[5]) prot_lo[cur[4:0]] <= prot_wd;
+        if (rst_n && prot_we &&  cur[5]) prot_hi[cur[4:0]] <= prot_wd;
+    end
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             st <= S_IDLE; op_done <= 1'b0; targets <= 64'd0; blk_target <= 1'b0; op_tag <= 36'd0;
+            uniq <= {64{1'b1}}; first <= 1'b0;
             lockout <= {64{1'b1}}; lockin <= {64{1'b1}}; valid <= 64'd0; used <= 64'd0;
             b_lockout <= 8'hFF; b_valid <= 8'd0;
-            for (int i = 0; i < 64; i++) begin tag[i] <= 36'd0; pay[i] <= 46'd0; end
+            for (int i = 0; i < 64; i++) begin tag[i] <= 36'd0; rpn[i] <= 20'd0; end
             for (int i = 0; i < 8; i++) begin
                 b_space[i] <= 0; b_vpn[i] <= 0; b_mask[i] <= 0; b_trans[i] <= 0; b_ar[i] <= 0; b_aid[i] <= 0; b_flags[i] <= 0;
             end
         end else begin
             op_done <= 1'b0;
-            if (lk_use && !op_cam) used <= used | sel;
+            if (lk_use && !op_cam) used <= used | hitv;
             case (st)
                 S_IDLE: if (op_req && !op_done) begin
                     blk_target <= 1'b0;
                     if (is_purge_all) begin
                         valid <= 64'd0;
-                        st <= S_DONE;
+                        op_done <= 1'b1;
                     end else
                         st <= S_CAM;                    // the match registers load op_tag's compare now
                     op_tag <= {op_space, op_off[31:12]};
@@ -228,42 +268,46 @@ module pa_tlb
                         end
                     end
                 end
-                S_SELECT: st <= S_WALK;                 // targets settled
+                S_SELECT: begin st <= S_WALK; first <= 1'b1; end    // targets settled
                 S_WALK: begin
                     if (any_target) begin
                         targets[cur] <= 1'b0;
                         if (is_ins_a) begin
                             tag[cur] <= op_tag;
-                            valid[cur] <= 1'b0;
+                            valid[cur] <= ap_valid;
                             lockout[cur] <= dr8_lockout;
                             lockin[cur] <= dr8_lockin;
-                            pay[cur] <= {op_gr[24:5], 26'd0};
+                            rpn[cur] <= op_gr[24:5];
+                            uniq[cur] <= first; first <= 1'b0;      // the lowest of the entries written answers
                         end else if (is_ins_p) begin
                             valid[cur] <= 1'b1;
-                            pay[cur][25:0] <= {op_gr[26:20], op_gr[15:1], op_gr[29], op_gr[28], op_gr[27], op_gr[19]};
                         end else if (is_purge) begin
                             valid[cur] <= 1'b0;
                         end
-                    end else if (blk_target) begin
-                        blk_target <= 1'b0;
-                        if (is_ins_a) begin
-                            b_space[dr8_bptr] <= op_space;
-                            b_vpn[dr8_bptr] <= op_off[31:19];
-                            b_mask[dr8_bptr] <= op_off[18:12];
-                            b_trans[dr8_bptr] <= op_gr[24:12];
-                            b_valid[dr8_bptr] <= 1'b0;
-                            b_lockout[dr8_bptr] <= dr8_lockout;
-                            b_ar[dr8_bptr] <= 7'd0; b_aid[dr8_bptr] <= 15'd0; b_flags[dr8_bptr] <= 4'd0;
-                        end else if (is_ins_p) begin
-                            b_valid[dr8_bptr] <= 1'b1;
-                            b_ar[dr8_bptr] <= op_gr[26:20]; b_aid[dr8_bptr] <= op_gr[15:1];
-                            b_flags[dr8_bptr] <= {op_gr[29], op_gr[28], op_gr[27], op_gr[19]};
-                        end else if (is_purge) begin
-                            b_valid[dr8_bptr] <= 1'b0;
+                        if (!more_targets && !blk_target) begin st <= S_IDLE; op_done <= 1'b1; end
+                    end else begin
+                        if (blk_target) begin
+                            blk_target <= 1'b0;
+                            if (is_ins_a) begin
+                                b_space[dr8_bptr] <= op_space;
+                                b_vpn[dr8_bptr] <= op_off[31:19];
+                                b_mask[dr8_bptr] <= op_off[18:12];
+                                b_trans[dr8_bptr] <= op_gr[24:12];
+                                b_valid[dr8_bptr] <= 1'b0;
+                                b_lockout[dr8_bptr] <= dr8_lockout;
+                                b_ar[dr8_bptr] <= 7'd0; b_aid[dr8_bptr] <= 15'd0; b_flags[dr8_bptr] <= 4'd0;
+                            end
+                            if (is_ins_p || is_ins_ap) begin
+                                b_valid[dr8_bptr] <= 1'b1;
+                                b_ar[dr8_bptr] <= p_gr[26:20]; b_aid[dr8_bptr] <= p_gr[15:1];
+                                b_flags[dr8_bptr] <= {p_gr[29], p_gr[28], p_gr[27], p_gr[19]};
+                            end else if (is_purge) begin
+                                b_valid[dr8_bptr] <= 1'b0;
+                            end
                         end
-                    end else st <= S_DONE;
+                        st <= S_IDLE; op_done <= 1'b1;
+                    end
                 end
-                S_DONE: begin op_done <= 1'b1; st <= S_IDLE; end
                 default: st <= S_IDLE;
             endcase
         end

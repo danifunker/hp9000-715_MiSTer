@@ -41,6 +41,10 @@ module pa_core
     input  logic [3:0]  f2_perr,
     input  logic        f2_itlb, f2_imp,
     input  logic [2:0]  f2_type,
+    input  logic        f2_btb,            // the fetch unit steered the fetch after this one's slot to f2_bt
+    input  logic [31:0] f2_bt,
+    output logic        btb_we, btb_wv,    // the target buffer's write
+    output logic [31:0] btb_wpc, btb_wt,
     output logic        psw_c_o,
     output logic [4:0]  ihash_o,
     output logic [31:0] dr8_o,
@@ -58,6 +62,8 @@ module pa_core
     output logic        redir_slot_in_d,   // E's redirect with its delay slot held in D
     output logic        redir_d,           // D's prediction redirects (whether or not E/W override it)
     output logic [31:0] redir_d_target,    // its target, free of E's adder (the fetch's early lookup)
+    output logic [31:0] redir_tp4,         // redir_target + 4 of a branch redirect, from parallel adders
+    output logic [31:0] redir_d_tp4, redir_d_tp8,  // D's target + 4 and + 8
 
     // TLB (pa_tlb)
     output logic [15:0] tlb_lk_space,   // the next lookup tag (E's address or the I-LAB's request)
@@ -73,22 +79,32 @@ module pa_core
     input  logic        tlb_lk_pid_rd, tlb_lk_pid_wr,
     output logic [15:0] pid_o [4],
     input  logic        tlb_lk_t, tlb_lk_d, tlb_lk_b, tlb_lk_u,
-    // FP unit (pa_fpunit): operations issue at W commit, loads write at W commit,
-    // stores read in W; the unit's busy / FPSR.T / FPSR feed D's stall and E's traps
+    // FP unit (pa_fpunit): operations run from E and commit in W, loads write at W
+    // commit, stores read in W; the unit's D interlock, W hold, FPSR.T and FPSR
+    // feed D's stall, W's hold and the traps
+    output logic        fp_adv,
+    output logic        fp_kill,
+    output logic [31:0] fp_d_insn,
+    output logic        fp_d_fpop, fp_d_ftest, fp_d_fp, fp_d_adv,
+    input  logic        fp_d_wait,
+    output logic        fp_e_fpop, fp_e_fpld,
+    output logic [31:0] fp_e_insn,
+    input  logic        fp_w_hold,
+    input  logic        fp_t_set,           // FPSR.T is being set by the operation committing now
     output logic        fp_issue,
     output logic [31:0] fp_insn,
     output logic        fp_ld_we,
     output logic [63:0] fp_ld_data,
-    output logic        fp_st_dbl,          // the store in W is FSTD (w_c.size): the FPU's store-data select without an opcode decode
+    output logic        fp_st_dbl,          // the store in M is FSTD (m_c.size): the FPU reads a store's source in M
+    output logic [31:0] fp_m_insn,
     output logic        fp_st_commit,
     input  logic [63:0] fp_st_data,
-    input  logic        fp_busy,
     input  logic        fp_t,
     input  logic [31:0] fpsr,
     output logic        tlb_op_req,
     output tlb_op_e     tlb_op,
     output logic [15:0] tlb_op_space,
-    output logic [31:0] tlb_op_off, tlb_op_gr,
+    output logic [31:0] tlb_op_off, tlb_op_gr, tlb_op_gr2,
     input  logic        tlb_op_done,
     input  logic        tlb_op_cam,         // the TLB's CAM is comparing an operation's tag this cycle
     // the fetch unit's I-LAB refill (served when M does not need the TLB)
@@ -141,6 +157,7 @@ module pa_core
     input  logic        d_ack, d_err,
     input  logic [63:0] d_rdata,
     input  logic        sb_empty,
+    input  logic        sb_valid,       // the store buffer is occupied (an uncached store waits)
     input  logic        sb_err,
 
     // interrupts and configuration
@@ -265,7 +282,7 @@ module pa_core
     // ================================================================ W-stage control (declared early)
     typedef enum logic [3:0] { W_RUN, W_WAIT, W_DONE, W_OP, W_REPLAY, W_WALK_RD, W_WALK_A, W_WALK_P, W_WFAIL, W_WALK_RD3 } wst_e;
     wst_e        wst;
-    logic        w_hold, w_commit, w_redir, w_trap_take;
+    logic        w_hold, w_hold_nt, w_commit, w_redir, w_trap_take;
     logic        we0, we1;
     logic [4:0]  wa0, wa1;
     logic [31:0] wd0, wd1;
@@ -274,8 +291,11 @@ module pa_core
     wire adv = !w_hold;
 
     // ================================================================ D stage
-    ctrl_t dc;
-    pa_decode u_dec (.insn(d_insn), .c(dc));
+    // The decoder works on F2's word; its control word is registered into D with the
+    // instruction (`dc`), so D starts from flip-flops (cpu-timing.md 14). The decoder is a
+    // function of the word alone, and d_insn changes only where dc does.
+    ctrl_t dc, f2_c;
+    pa_decode u_dec (.insn(f2_insn), .c(f2_c));
 
     logic [31:0] rd0, rd1, gra_d, grb_d;
     pa_regfile u_rf (
@@ -299,9 +319,15 @@ module pa_core
     wire m_gload = m_c.fu == FU_LOAD && !m_c.fpm;
     wire mp0 = m_fw && m_c.rt_we && m_c.rt != 0;
     wire mp1 = m_fw && m_c.base_we && m_c.rb != 0;
+`ifdef PA_LD_W
+    // a load's word is not forwarded from M: its reader waits in D (ld_use) and reads W
+    wire [31:0] m_fw_rt = m_result;
+    wire bp_ld_a = 1'b0, bp_ld_b = 1'b0;
+`else
     wire [31:0] m_fw_rt = m_gload ? m_ld : m_result;
     wire bp_ld_a = dc.ra != 0 && mp0 && m_c.rt == dc.ra && m_gload;
     wire bp_ld_b = dc.rb != 0 && mp0 && m_c.rt == dc.rb && m_gload;
+`endif
     always_comb begin
         gra_d = rd0; grb_d = rd1;
         if (dc.ra != 0) begin
@@ -324,34 +350,89 @@ module pa_core
     // results that are not in m_result when the instruction is in M
     function automatic logic late_rt(input ctrl_t c);
         late_rt = (c.fu == FU_LOAD && !c.fpm) || (c.fu == FU_SYS && c.sysop == SYS_LDSID) ||
+                  (c.fu == FU_SYS && (c.sysop == SYS_SSM || c.sysop == SYS_RSM)) ||     // the old PSW bits, read in W
                   (c.fu == FU_MMU && (c.sysop == MM_PROBE || c.sysop == MM_LPA || c.sysop == MM_LCI)) ||
                   (c.fu == FU_DIAG && c.rt_we);
     endfunction
-    wire ld_use = (e_valid && !e_nul && late_rt(e_c) && e_c.rt != 0 &&
+    // (the interlocks' questions about the instructions ahead are answered once, as the
+    // control word enters E, and travel with it: cls_of below -- cpu-timing.md 15)
+    logic [5:0] e_cls, m_cls, w_cls;   // [0] late result [1] serialising [2] light MTCTL [3] BLE [4] FP control access [5] FP operation
+    logic       d_rcr, d_isfp, d_fpmlo; // D's word: reads a control register / an FP instruction / an FP load or store of fr0-fr3
+    wire ld_use = (e_valid && !e_nul && e_cls[0] && e_c.rt != 0 &&
                    (e_c.rt == d_f6_10 || e_c.rt == d_f11_15)) ||
-                  (m_valid && !m_nul && late_rt(m_c) && !m_gload && m_c.rt != 0 &&
+`ifdef PA_LD_W
+                  (m_valid && !m_nul && m_cls[0] && m_c.rt != 0 &&
+`else
+                  (m_valid && !m_nul && m_cls[0] && !m_gload && m_c.rt != 0 &&
+`endif
                    (m_c.rt == d_f6_10 || m_c.rt == d_f11_15));
-    function automatic logic ser_stall(input ctrl_t c);
-        ser_stall = (c.fu == FU_SYS) && (c.sysop == SYS_MTSP || (c.sysop == SYS_MTCTL && c.cr != 5'd11));
+    // A write of a space register or of a control register the stages before W
+    // use (the PIDs in M's protection check, the CCR in E's coprocessor check;
+    // the recovery counter and the timer, kept with them) holds every
+    // instruction in D until it has committed. The other control registers --
+    // IVA, EIEM, EIRR, the interruption registers CR17-CR22 and the temporaries
+    // CR24-CR31 -- are read before W only by MFCTL and by the TLB inserts'
+    // fast forms (E), so only those wait (and DIAG, kept with them): the
+    // interruption paths of an OS are full of such MTCTLs (cpu-timing.md 10).
+    function automatic logic ser_light_cr(input logic [4:0] cr);
+        ser_light_cr = cr == 5'd14 || cr == 5'd15 || (cr >= 5'd17 && cr <= 5'd31);
     endfunction
-    wire ser_pending = (e_valid && ser_stall(e_c)) || (m_valid && ser_stall(m_c)) || (w_valid && ser_stall(w_c));
-    // an FP instruction waits in D while an FP operation is in E/M/W or in the unit
-    // (operands are read and results written in order at W, so nothing else is
-    // needed), and while an FP load or store of fr0-fr3 is in E/M/W: FSTD fr0
-    // clears T and FLD fr0 rewrites the whole status at W commit, and the next
-    // FP instruction's trap-14 check in E must see the result (sec. 3.5; the
+    function automatic logic ser_stall(input ctrl_t c);
+        ser_stall = (c.fu == FU_SYS) && (c.sysop == SYS_MTSP || (c.sysop == SYS_MTCTL && c.cr != 5'd11 && !ser_light_cr(c.cr)));
+    endfunction
+    function automatic logic ser_light(input ctrl_t c);
+        ser_light = (c.fu == FU_SYS) && c.sysop == SYS_MTCTL && ser_light_cr(c.cr);
+    endfunction
+    wire d_reads_cr = (d_insn[31:26] == 6'h00 && d_insn[12:5] == 8'h45) ||      // MFCTL
+                      d_insn[31:26] == 6'h01 || d_insn[31:26] == 6'h05;         // the memory-management group, DIAG
+    wire ser_pending = (e_valid && e_cls[1]) || (m_valid && m_cls[1]) || (w_valid && w_cls[1]) ||
+                       // a light MTCTL, or BLE (it writes sr0 at its commit; the group that can
+                       // name sr0 reads its space register in D)
+                       (d_rcr && ((e_valid && (e_cls[2] || e_cls[3])) || (m_valid && (m_cls[2] || m_cls[3])) ||
+                                  (w_valid && (w_cls[2] || w_cls[3]))));
+    // FP operations run beside the pipeline from E and commit in W (pa_fpunit):
+    // an FP instruction waits in D for what the unit reports (`fp_d_wait`: a
+    // source register not yet written, FTEST behind an operation, ...), and
+    // while an FP load or store of fr0-fr3 is in E/M/W: FSTD fr0 clears T and
+    // FLD fr0 rewrites the whole status at W commit, and the next FP
+    // instruction's trap-14 check in E must see the result (sec. 3.5; the
     // real chip interlocks these for 4 cycles, ERS s.7.5.6)
-    wire d_is_fp = dc.fu == FU_FP || dc.fpm;
+    // (from the opcode bits, not the decoder's control word: these are in front of D's stall)
+    wire d_fpop_raw = d_insn[31:26] == 6'h0C || d_insn[31:26] == 6'h0E || d_insn[31:26] == 6'h06 || d_insn[31:26] == 6'h26;
+    wire d_fpm_raw  = d_insn[31:26] == 6'h09 || d_insn[31:26] == 6'h0B;
+    wire d_is_fp = d_fpop_raw || d_fpm_raw;
     function automatic logic fp_ctl_access(input ctrl_t c, input logic [31:0] insn);
         fp_ctl_access = c.fpm && insn[4:0] < 5'd4;
     endfunction
-    wire fp_pending = fp_busy || (e_valid && (e_c.fu == FU_FP || fp_ctl_access(e_c, e_insn))) ||
-                      (m_valid && (m_c.fu == FU_FP || fp_ctl_access(m_c, m_insn))) ||
-                      (w_valid && (w_c.fu == FU_FP || fp_ctl_access(w_c, w_insn)));
-    wire d_stall = d_valid && (ld_use || ser_pending || (d_is_fp && fp_pending));
+    // (and a load or store of fr0-fr3 waits for the FP operations ahead of it:
+    // a store's source -- the status with its flags -- is read in M)
+    wire fp_pending = fp_d_wait || (e_valid && e_cls[4]) || (m_valid && m_cls[4]) || (w_valid && w_cls[4]) ||
+                      (d_fpmlo && ((e_valid && e_cls[5]) || (m_valid && m_cls[5])));
+    function automatic logic [5:0] cls_of(input ctrl_t c, input logic [31:0] insn);
+        cls_of = {c.fu == FU_FP, fp_ctl_access(c, insn), c.fu == FU_BRANCH && c.br == BR_BLE,
+                  ser_light(c), ser_stall(c), late_rt(c)};
+    endfunction
+    wire d_stall = d_valid && (ld_use || ser_pending || (d_isfp && fp_pending));
     assign dbg_fp_stall = adv && d_valid && d_is_fp && fp_pending && !ld_use && !ser_pending;
+    // The FP unit's stages move on W's hold as it would be without an
+    // interruption (`w_hold_nt`): the two differ only in a cycle in which W takes
+    // one, and then `fp_kill` drops everything the unit holds. That keeps the
+    // interruption select (EIRR & EIEM, the vector) out of the enable of the
+    // unit's thousand stage registers and those registers off `adv`'s net.
+    assign fp_adv    = !w_hold_nt;
+    assign fp_kill   = w_redir;
+    assign fp_d_insn = d_insn;
+    assign fp_d_fpop = d_valid && d_fpop_raw;
+    // (D's move as the unit sees it, likewise without the interruption select:
+    // its decode, operand and interlock registers load a third of a cycle earlier)
+    assign fp_d_adv  = !w_hold_nt && !d_stall;
+    assign fp_d_ftest = d_insn[31:26] == 6'h0C && d_insn[8:6] == 3'b000 && d_insn[10:9] == 2'b10 && d_insn[5];
+    assign fp_d_fp   = d_valid && d_is_fp;
+    assign fp_e_fpop = e_valid && !e_nul && e_c.fu == FU_FP;
+    assign fp_e_fpld = e_valid && !e_nul && e_c.fpm && e_c.fu == FU_LOAD;
+    assign fp_e_insn = e_insn;
     wire adv_d = adv && !d_stall;              // D -> E this cycle
-    assign adv_f2 = adv_d;                     // F2 -> D (also when D is empty)
+    assign adv_f2 = !w_hold_nt && !d_stall;                     // F2 -> D (also when D is empty)
 
     // forwarding selects for the instruction entering E (what will be in M then;
     // anything older was bypassed in D)
@@ -369,8 +450,11 @@ module pa_core
     wire w_mtsar = w_c.fu == FU_SYS && w_c.sysop == SYS_MTCTL && w_c.cr == 5'd11;
     wire [1:0] d_sar_sel = (e_valid && !e_nul && e_mtsar) ? 2'd1 : 2'd0;
     // SAR as D sees it: an MTSAR in M or W bypassed, else the register
-    wire [4:0] d_sar = (m_valid && !m_nul && m_mtsar) ? m_result[4:0] :
-                       (w_valid && !w_nul && w_mtsar) ? w_result[4:0] : sar;
+    // a MTSAR's value on its way to W, in registers of its own (e_result of a MTCTL is its
+    // source register): the shifter's result is then not in front of the shift amount
+    logic [4:0] m_sar5, w_sar5;
+    wire [4:0] d_sar = (m_valid && !m_nul && m_mtsar) ? m_sar5 :
+                       (w_valid && !w_nul && w_mtsar) ? w_sar5 : sar;
 
     // static prediction
     wire e_is_branch = e_valid && e_c.fu == FU_BRANCH;
@@ -381,10 +465,43 @@ module pa_core
     wire [31:0] f2_disp   = (f2_insn[31:26] == 6'h3A) ? br_disp17(f2_insn) : br_disp12(f2_insn);
     wire [31:0] f2_target = f2_iaoq_f + 32'd8 + f2_disp;
     logic [31:0] d_target_r;
+    // ---- the return stack and the branch history table (cpu-timing.md 12)
+    // `bv %r0(%rp)` in F2 takes the top of the return stack as its target; D then predicts it
+    // like a BL and E checks the register against it.
+    logic [31:0] ras [8];
+    logic [2:0]  ras_sp;                       // the next free entry
+    logic [3:0]  ras_cnt;                      // valid entries (saturates at 8)
+    wire  [31:0] ras_top = ras[ras_sp - 3'd1];
+    wire f2_ret = f2_insn[31:26] == 6'h3A && f2_insn[15:13] == 3'd6 && f2_insn[25:21] == 5'd2 && f2_insn[20:16] == 5'd0;
+    logic        d_ret;                        // D's instruction is a return with a predicted target
+    // two-bit counters: >= 2 = this branch goes against the static rule
+    (* ramstyle = "MLAB, no_rw_check" *) logic [1:0] bht0 [32];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [1:0] bht1 [32];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [1:0] bht2 [32];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [1:0] bht3 [32];
+    initial for (int i = 0; i < 32; i++) begin bht0[i] = 2'd0; bht1[i] = 2'd0; bht2[i] = 2'd0; bht3[i] = 2'd0; end
+    logic [1:0] f2_bht, d_bht, e_bht, m_bht;
+    always_comb case (f2_iaoq_f[8:7])
+        2'd0:    f2_bht = bht0[f2_iaoq_f[6:2]];
+        2'd1:    f2_bht = bht1[f2_iaoq_f[6:2]];
+        2'd2:    f2_bht = bht2[f2_iaoq_f[6:2]];
+        default: f2_bht = bht3[f2_iaoq_f[6:2]];
+    endcase
     wire [31:0] d_target = (dc.br == BR_GATE) ? {d_target_r[31:2], 2'b00} : d_target_r;   // GATE: PL 0 (C = 0)
-    wire d_pred = d_valid && dc.fu == FU_BRANCH && !dc.illegal && !e_is_branch &&
-                  ((dc.br == BR_COND && dc.disp[31]) || dc.br == BR_BL || dc.br == BR_GATE);
-    wire d_redir = d_pred && adv_d;
+    logic d_btb, d_bt_ok, e_bad;
+    // (not behind a branch in E, and not while E undoes a wrong steer of the target buffer:
+    // E's redirect wins in the fetch unit, so D's would be lost)
+    wire d_pred = d_valid && dc.fu == FU_BRANCH && !dc.illegal && !e_is_branch && !(e_valid && e_bad) &&
+                  ((dc.br == BR_COND && (dc.disp[31] ^ d_bht[1])) || dc.br == BR_BL || dc.br == BR_GATE ||
+                   (dc.br == BR_BV && d_ret));
+    // the branch target buffer (pa_fetch, cpu-timing.md 13): D's instruction was steered
+    // (d_btb) and, compared a stage early, to the target D predicts (d_bt_ok)
+`ifdef PA_BTB_NOTRUST
+    wire d_follow = 1'b0;                       // simulation: D redirects even when the fetch follows
+`else
+    wire d_follow = d_btb && d_bt_ok && dc.br != BR_GATE;
+`endif   // the fetch already follows the prediction
+    wire d_redir = d_pred && adv_d && !d_follow;
 
     // ================================================================ E stage
     // operands
@@ -402,7 +519,7 @@ module pa_core
     end
     wire [7:0] cb_in  = (e_cb_sel == 2'd1) ? m_cb : (e_cb_sel == 2'd2) ? w_cb : psw[15:8];
     wire       v_in   = (e_v_sel == 2'd1)  ? m_v  : (e_v_sel == 2'd2)  ? w_v  : psw[P_V];
-    wire [4:0] sar_in = (e_sar_sel == 2'd1) ? m_result[4:0] : e_sar_r;
+    wire [4:0] sar_in = (e_sar_sel == 2'd1) ? m_sar5 : e_sar_r;
     wire [1:0] cur_pl = e_iaoq_f[1:0];
 
     // ---- ALU
@@ -443,9 +560,13 @@ module pa_core
     // the data space and virtual address of the instruction in E: the (s,b) rule,
     // the 3-bit sr field of the I-side TLB/cache ops, or IIAQ / ISR+IOR for the
     // fast inserts
-    wire [15:0] e_sp = e_c.tlb_fast ? (e_c.tlb_i ? iiasq_f : isr) :
-                       e_c.tlb_i    ? sr[e_c.sr] :
-                       (e_c.s2 != 0) ? sr[e_c.s2] : sr[{1'b1, fb[31:30]}];
+    // (the explicit space registers are read in D and registered -- nothing
+    // writes them while their reader is in D, see ser_pending)
+    // (every case but the short pointer's is selected in D: e_sp_fix. IIASQ / ISR for the fast
+    // inserts are written by an interruption or by a MTCTL the insert waits for in D.)
+    logic [15:0] e_sp_fix;
+    logic        e_sp_short;
+    wire [15:0] e_sp = e_sp_short ? sr[{1'b1, fb[31:30]}] : e_sp_fix;
     wire [31:0] e_va = e_c.tlb_fast ? (e_c.tlb_i ? iiaoq_f : ior) : ls_ea;
     function automatic logic [4:0] hash_of(input logic [15:0] sp);     // cpu.md 2.7
         return {sp[4], sp[3], sp[0], sp[1], sp[2]};
@@ -453,12 +574,19 @@ module pa_core
     wire e_is_data = e_c.fu == FU_LOAD || e_c.fu == FU_STORE;
     wire e_is_na   = e_c.fu == FU_MMU && (e_c.sysop == MM_FDC || e_c.sysop == MM_PDC || e_c.sysop == MM_FIC);
     wire e_rdtlb   = e_c.fu == FU_DIAG && e_c.sysop == DG_RDTLB;
-    wire e_xlate   = ((e_is_data && !e_c.absolute) || e_is_na) && psw[P_D] ||
-                     (e_c.fu == FU_MMU && (e_c.sysop == MM_PROBE || e_c.sysop == MM_LPA)) || e_rdtlb;
+    // decided in D and registered (`e_xl`): it is in front of the TLB's tag select
+    // and compare. PSW[D] is the same for the instruction in D and in E: whatever
+    // changes it (RFI, an interruption, SSM / RSM / MTSM of D) flushes the pipeline
+    wire d_xlate   = (((dc.fu == FU_LOAD || dc.fu == FU_STORE) && !dc.absolute) ||
+                      (dc.fu == FU_MMU && (dc.sysop == MM_FDC || dc.sysop == MM_PDC || dc.sysop == MM_FIC))) && psw[P_D] ||
+                     (dc.fu == FU_MMU && (dc.sysop == MM_PROBE || dc.sysop == MM_LPA)) ||
+                     (dc.fu == FU_DIAG && dc.sysop == DG_RDTLB);
+    logic e_xl;
+    wire e_xlate   = e_xl;
     wire [4:0] e_hash = (((e_is_data || e_is_na) && psw[P_D]) || e_rdtlb) && dr0[4] ? hash_of(e_sp) : 5'd0;
 
     // D-cache lookup for the instruction moving into M
-    assign dc_lk_en   = adv;
+    assign dc_lk_en   = !w_hold_nt;     // with M's data registers (where this differs from adv, W redirects)
     assign dc_lk_addr = ls_ea;
     assign dc_lk_hash = e_hash;
     assign dc_m_addr  = m_ea;
@@ -505,6 +633,29 @@ module pa_core
                 br_new_space = 1'b1;
             end
         endcase
+    end
+    // the return stack's top as F2 needs it: a link to rp still in E counts (with the target
+    // buffer a callee's first instruction is in F2 while its call is in E)
+    wire        e_link_rp  = e_valid && !e_nul && e_is_branch && e_c.link && e_c.rt == 5'd2 &&
+                             e_c.br != BR_BV && e_c.br != BR_COND;
+    wire [31:0] e_link_val = (e_c.br == BR_GATE) ? {e_seq[31:2], cur_pl} : e_seq;
+    wire [31:0] ras_pred   = e_link_rp ? e_link_val : ras_top;
+    wire        ras_ok     = e_link_rp || ras_cnt != 4'd0;
+    // The target + 4, each from an adder beside the target's own: the fetch unit's next IAOQ
+    // back no longer has an adder behind the E / D target select (cpu-timing.md 11). The low
+    // two bits (the privilege level) are the target's.
+    logic [31:0] br_target_p4;
+    wire [29:0] e_target_w1 = e_target[31:2] + 30'd1;
+    wire [31:0] e_seq_p4 = e_iaoq_b + 32'd8;
+    always_comb begin
+        br_target_p4 = {e_target_w1, 2'b00};
+        case (e_c.br)
+            BR_COND, BR_BL, BR_GATE: ;
+            BR_BLR:  br_target_p4 = e_iaoq_f + 32'd12 + {fa[28:0], 3'b000};
+            BR_BV:   br_target_p4 = fb + {fa[28:0], 3'b000} + 32'd4;
+            default: br_target_p4 = fb + e_c.disp + 32'd4;               // BE / BLE
+        endcase
+        br_target_p4[1:0] = br_target[1:0];
     end
     // GATE: C = 0 -> PL 0; C = 1 -> min(current, type{1:2}) when the page's type >= 4, else unchanged
     wire [1:0] gate_pl = !psw[P_C] ? 2'b00 : !e_type[2] ? cur_pl : (e_type[1:0] < cur_pl ? e_type[1:0] : cur_pl);
@@ -638,7 +789,11 @@ module pa_core
     end
 
     // ---- E redirect: resolve against the prediction
-    wire e_mispred = e_is_branch && (e_taken != e_pred || (e_taken && e_pred && e_c.br == BR_GATE && gate_pl != 2'b00));
+    // a predicted return (bv %r0(%rp): the index is GR0) against the register, without E's adder
+    wire [31:0] e_ret_target = {fb[31:2], (fb[1:0] < cur_pl) ? cur_pl : fb[1:0]};
+    wire e_mispred = (e_valid && e_bad) || e_is_branch && (e_taken != e_pred ||
+                     (e_taken && e_pred && ((e_c.br == BR_GATE && gate_pl != 2'b00) ||
+                                            (e_c.br == BR_BV && e_ret_target != e_target))));
     wire e_redir = adv && e_mispred;
     assign redir          = e_redir || d_redir;
     assign redir_new_space = e_redir && e_taken && br_new_space;
@@ -647,7 +802,15 @@ module pa_core
     assign redir_from_e   = e_redir;
     assign redir_slot_in_d = e_redir && d_valid;
     assign redir_d        = d_redir;
+    wire btb_inv = adv && e_valid && e_bad;
+    assign btb_we  = btb_inv || (d_redir && dc.br != BR_GATE);
+    assign btb_wv  = !btb_inv;
+    assign btb_wpc = btb_inv ? e_iaoq_f : d_iaoq_f;
+    assign btb_wt  = d_target;
     assign redir_d_target = d_target;
+    assign redir_d_tp4    = {d_target_r[31:2] + 30'd1, d_target[1:0]};
+    assign redir_d_tp8    = {d_target_r[31:2] + 30'd2, d_target[1:0]};
+    assign redir_tp4      = e_redir ? (e_taken ? br_target_p4 : e_seq_p4) : redir_d_tp4;
 
     // ================================================================ M stage
     // TLB lookup: the instruction in M when it translates, else the fetch unit's refill
@@ -666,8 +829,13 @@ module pa_core
     // (the tag select is E's own need, never the W hold: `adv` only gates
     // the load, so no W-stage control sits in front of the CAM -- 4.10)
     wire e_need = e_valid && !e_nul && e_xlate;
-    assign tlb_lk_space = e_need ? e_sp : it_space;
-    assign tlb_lk_vpn   = e_need ? e_va[31:12] : it_vpn;
+    // the I-LAB's request through a register here (it_ack below checks the request against the
+    // registered tag, so a request that moved in between is just not served)
+    logic [15:0] it_space_q;
+    logic [19:0] it_vpn_q;
+    always_ff @(posedge clk) begin it_space_q <= it_space; it_vpn_q <= it_vpn; end
+    assign tlb_lk_space = e_need ? e_sp : it_space_q;
+    assign tlb_lk_vpn   = e_need ? e_va[31:12] : it_vpn_q;
     assign tlb_lk_load  = adv || !m_need;
     logic        lk_is_it;              // the registered match is the I-LAB's
     always_ff @(posedge clk) begin
@@ -752,8 +920,14 @@ module pa_core
     wire w_is_cmem  = w_is_mem && w_cached;          // a cacheable data access
     wire w_is_sync  = w_c.fu == FU_SYS && w_c.sysop == SYS_SYNC;
     wire w_is_rfi   = w_c.fu == FU_SYS && (w_c.sysop == SYS_RFI || w_c.sysop == SYS_RFIR);
-    wire w_flush    = (w_c.fu == FU_SYS && (w_c.sysop == SYS_RFI || w_c.sysop == SYS_RFIR ||
-                       w_c.sysop == SYS_SSM || w_c.sysop == SYS_RSM || w_c.sysop == SYS_MTSM)) ||
+    // SSM / RSM / MTSM flush the pipeline behind them (the instructions there
+    // were fetched and translated under the old D and P bits) -- unless only
+    // the I, Q and R bits change, which nothing uses before W: an OS's
+    // interrupt masking (rsm / ssm of I, mtsm back) then costs one cycle
+    wire w_sm_light = (w_c.sysop == SYS_SSM || w_c.sysop == SYS_RSM) ? (w_c.sm_imm[6:0] & 7'b1100110) == 7'd0 :
+                      ((w_result[6:0] ^ psw[6:0]) & 7'b1100110) == 7'd0;        // MTSM: by the bits that differ
+    wire w_sm_flush = w_c.fu == FU_SYS && (w_c.sysop == SYS_SSM || w_c.sysop == SYS_RSM || w_c.sysop == SYS_MTSM) && !w_sm_light;
+    wire w_flush    = (w_c.fu == FU_SYS && (w_c.sysop == SYS_RFI || w_c.sysop == SYS_RFIR)) || w_sm_flush ||
                       w_c.fu == FU_DIAG || w_c.fu == FU_MMU || w_opflush;
     // which cache engine, if any, an instruction in W uses
     wire w_dc_op = w_c.fu == FU_MMU && (w_c.sysop == MM_FDC || w_c.sysop == MM_FDCE || w_c.sysop == MM_PDC) ||
@@ -773,6 +947,16 @@ module pa_core
     wire hpmc_cache = (dr0[25] & ~dr0[24]) | (dr0[23] & ~dr0[22]) | (dr0[21] & ~dr0[20]) |
                       (w_valid && ((w_l2i_err & ~dr0[24]) | (w_l1i_err & ~dr0[20]) | (w_l2d_err & ~dr0[22])));
     wire w_exec = w_valid && !w_nul;
+    // The delayed FP trap (sec. 3.5) for an instruction that passed E before the
+    // operation ahead of it set FPSR.T at its commit: `w_tl` is set as it enters
+    // W (a flip-flop, from E's verdict in `m_trap` and the T bit as it will be),
+    // and the instruction then takes trap 14 as it would have in E -- ahead of
+    // the unaligned and the data traps of its access; a TLB miss the walker can
+    // serve is walked first and the replay meets T in E
+    logic w_tl;
+    wire m_fstd_fr0 = m_c.fpm && m_c.fu == FU_STORE && m_c.size == 2'd3 && m_insn[4:0] == 5'd0;
+    wire m_tl = m_valid && !m_nul && (m_c.fu == FU_FP || m_c.fpm) && !m_fstd_fr0 &&
+                (m_trap == TRAP_NONE || m_trap == TRAP_UNALIGNED) && (fp_t || fp_t_set);
 
     // ---- interruption select at the first W cycle
     logic [5:0] w_vec;
@@ -788,6 +972,9 @@ module pa_core
         else if (take_rctr)                             w_vec = TRAP_RCTR;
         else if (take_ext)                              w_vec = TRAP_EXT;
         else if (take_lpmc)                             w_vec = TRAP_LPMC;
+        else if (!w_nul && w_tl && !w_walkable_now) begin
+            w_vec = TRAP_ASSIST_EX; w_before = 1'b0;
+        end
         else if (!w_nul && w_trap != TRAP_NONE && !(w_trap == TRAP_HPMC && psw[P_M]) && !w_walkable_now) begin
             w_vec = w_trap; w_before = 1'b0;
         end
@@ -911,10 +1098,10 @@ module pa_core
     end
     assign tlb_op_space = tlb_op_space_r;
     assign tlb_op_off   = tlb_op_off_r;
-    assign tlb_op_gr    = (wst == W_WALK_A) ? pdir_w2 : (wst == W_WALK_P) ? pdir_w1 : w_result;
+    assign tlb_op_gr    = (wst == W_WALK_A) ? pdir_w2 : w_result;
+    assign tlb_op_gr2   = pdir_w1;                  // the walker's protection word (TLB_INS_AP)
     always_comb begin
-        if (wst == W_WALK_A) tlb_op = TLB_INS_A;
-        else if (wst == W_WALK_P) tlb_op = TLB_INS_P;
+        if (wst == W_WALK_A) tlb_op = TLB_INS_AP;      // address and protection in one operation
         else if (w_c.sysop == MM_TLB_PURGE) tlb_op = w_c.tlb_all ? TLB_PURGE_ALL : TLB_PURGE;
         else tlb_op = w_c.tlb_p ? TLB_INS_P : TLB_INS_A;
     end
@@ -952,10 +1139,11 @@ module pa_core
     assign dc_st_data = !w_c.fpm ? w_stdw :
                         (w_c.size == 2'd3) ? fp_st_data :
                         w_ea[2] ? {w_stdw[63:32], fp_st_data[31:0]} : {fp_st_data[31:0], w_stdw[31:0]};
-    // ---- FP unit interface (sec. 6.11): everything happens at W commit, in order
+    // ---- FP unit interface (sec. 6.11): every write happens at W commit, in order
     assign fp_issue     = w_commit && !w_nul && w_c.fu == FU_FP;
     assign fp_insn      = w_insn;
-    assign fp_st_dbl    = w_c.size == 2'd3;
+    assign fp_st_dbl    = m_c.size == 2'd3;
+    assign fp_m_insn    = m_insn;
     assign fp_ld_we     = w_commit && !w_nul && w_c.fpm && w_c.fu == FU_LOAD;
     assign fp_ld_data   = w_ld;
     assign fp_st_commit = w_commit && !w_nul && w_c.fpm && w_c.fu == FU_STORE;
@@ -966,10 +1154,24 @@ module pa_core
         if (w_valid) case (wst)
             W_RUN:  w_hold = (w_umem_go && (w_is_load || !d_ack)) ||
                              (w_mem_go && w_cached && (!dc_ready || !w_chit)) ||
-                             w_op_go || w_walk_go ||
+                             w_op_go || w_walk_go || fp_w_hold ||
                              (w_exec && w_is_sync && !sb_empty && !w_run_trap);
             W_WAIT, W_OP, W_REPLAY, W_WALK_RD, W_WALK_RD3, W_WALK_A, W_WALK_P, W_WFAIL: w_hold = 1'b1;   // RD3: cpu-requests #5
             default: w_hold = 1'b0;
+        endcase
+    end
+    // the same without the interruption select, for the FP unit (above)
+    wire w_mem_go_nt = w_exec && w_is_mem && wst == W_RUN && !w_walkable_now;
+    always_comb begin
+        w_hold_nt = 1'b0;
+        if (w_valid) case (wst)
+            W_RUN:  w_hold_nt = (w_mem_go_nt && !w_cached && (w_is_load || sb_valid)) ||     // = !d_ack of the store it would request
+                                (w_mem_go_nt && w_cached && (!dc_ready || !w_chit)) ||
+                                (w_exec && !w_walkable_now && (w_dc_op || w_ic_op || w_tlb_op)) ||
+                                w_walkable_now || fp_w_hold ||
+                                (w_exec && w_is_sync && !sb_empty);
+            W_WAIT, W_OP, W_REPLAY, W_WALK_RD, W_WALK_RD3, W_WALK_A, W_WALK_P, W_WFAIL: w_hold_nt = 1'b1;
+            default: w_hold_nt = 1'b0;
         endcase
     end
     // the instruction leaves W this cycle (commit or trap)
@@ -1016,9 +1218,8 @@ module pa_core
     // identical to the corresponding dtlb instructions"); the walker's inserts are not instructions
     wire w_itlb_op = w_c.fu == FU_MMU && (w_c.sysop == MM_TLB_INS || w_c.sysop == MM_TLB_PURGE);
     assign ilab_inval = w_trap_take ||
-                        (w_commit && !w_nul && (w_c.fu == FU_SYS && (w_c.sysop == SYS_RFI || w_c.sysop == SYS_RFIR ||
-                                                    w_c.sysop == SYS_SSM || w_c.sysop == SYS_RSM ||
-                                                    w_c.sysop == SYS_MTSM) ||
+                        (w_commit && !w_nul && (w_c.fu == FU_SYS && (w_c.sysop == SYS_RFI || w_c.sysop == SYS_RFIR) ||
+                                                w_sm_flush ||
                                                 w_pid_wr || w_itlb_op || w_c.fu == FU_DIAG));
     wire [31:0] vec_addr = (w_vec == TRAP_HPMC || w_vec == TRAP_TOC) ? 32'hF000_0000 : {iva[31:10], w_vec[4:0], 5'd0};
     always_comb begin
@@ -1041,6 +1242,23 @@ module pa_core
             redir_back_space = redir_space;
         end
     end
+    // the history table's update, from M's registers: towards 3 when the branch went against
+    // the static rule, towards 0 when it followed it
+    wire        bht_upd = m_valid && !m_nul && m_c.fu == FU_BRANCH && m_c.br == BR_COND;
+    wire        bht_agree = m_taken == m_c.disp[31];
+    wire [1:0]  bht_new = bht_agree ? (m_bht == 2'd0 ? 2'd0 : m_bht - 2'd1) : (m_bht == 2'd3 ? 2'd3 : m_bht + 2'd1);
+    wire        bht_we = rst_n && bht_upd && bht_new != m_bht;
+    always_ff @(posedge clk) begin
+        if (bht_we && m_iaoq_f[8:7] == 2'd0) bht0[m_iaoq_f[6:2]] <= bht_new;
+        if (bht_we && m_iaoq_f[8:7] == 2'd1) bht1[m_iaoq_f[6:2]] <= bht_new;
+        if (bht_we && m_iaoq_f[8:7] == 2'd2) bht2[m_iaoq_f[6:2]] <= bht_new;
+        if (bht_we && m_iaoq_f[8:7] == 2'd3) bht3[m_iaoq_f[6:2]] <= bht_new;
+    end
+`ifdef VERILATOR
+    // adv_f2, the D-cache's lookup and the data registers rely on it
+    always_ff @(posedge clk) if (rst_n && w_hold != w_hold_nt && !w_redir)
+        $error("pa_core: w_hold %b, w_hold_nt %b without a W redirect", w_hold, w_hold_nt);
+`endif
     assign cr16_wr_cmp = w_commit && !w_nul && w_c.fu == FU_SYS  && w_c.sysop == SYS_MTCTL && w_c.cr == 5'd16;
     assign cr16_wr_cnt = w_commit && !w_nul && w_c.fu == FU_DIAG && w_c.sysop == DG_MTCPU  && w_c.cr == 5'd1;
     logic cr16_wr_cmp, cr16_wr_cnt;
@@ -1067,10 +1285,13 @@ module pa_core
             w_ea <= 0; w_target <= 0; w_trap <= 0; w_trap_data <= 0; w_cb <= 0; w_v <= 0; w_space <= 0;
             w_be <= 0; w_stdata <= 0; w_c <= '0; w_ld <= 0; w_lderr <= 0;
             w_cached <= 0; w_hit <= 0; w_dirty <= 0; w_dperr <= 0; w_stdw <= 0; w_opflush <= 0; w_stfill <= 0; w_op_eng <= 0;
-            w_rpn <= 0; w_hash <= 0; w_walk <= 0; w_pdir_a <= 0; w_cr28_we <= 0; w_cr28_val <= 0;
+            w_rpn <= 0; w_hash <= 0; w_walk <= 0; w_pdir_a <= 0; w_cr28_we <= 0; w_cr28_val <= 0; w_tl <= 0; e_xl <= 0;
             d_itlb <= 0; d_imp <= 0; d_type <= 0; e_itlb <= 0; e_imp <= 0; e_type <= 0;
             m_space <= 0; m_hash <= 0; m_pl <= 0; m_ppl <= 0; m_xlate <= 0;
             pending_nul <= 1'b0; prev_taken <= 1'b0;
+            d_btb <= 1'b0; d_bt_ok <= 1'b0; e_bad <= 1'b0; dc <= '0;
+            e_cls <= '0; m_cls <= '0; w_cls <= '0; d_rcr <= 1'b0; d_isfp <= 1'b0; d_fpmlo <= 1'b0;
+            ras_sp <= 3'd0; ras_cnt <= 4'd0; d_ret <= 1'b0; d_bht <= 2'd0; e_bht <= 2'd0; m_bht <= 2'd0;
         end else begin
             // ---- W redirect kills everything younger (and W leaves)
             if (w_redir) begin
@@ -1078,29 +1299,12 @@ module pa_core
                 pending_nul <= psw_next[P_N];
                 prev_taken  <= psw_next[P_B];
             end else begin
-                // ---- M -> W, E -> M
+                // ---- M -> W, E -> M: what says whether there is an instruction, and the
+                // state that outlives it (the data registers follow below)
                 if (adv) begin
-                    w_valid <= m_valid; w_nul <= m_nul; w_err <= m_err; w_taken <= m_taken;
-                    w_nullify <= m_nullify; w_new_space <= m_new_space; w_insn <= m_insn;
-                    w_iaoq_f <= m_iaoq_f; w_iaoq_b <= m_iaoq_b; w_iasq_f <= m_iasq_f; w_iasq_b <= m_iasq_b;
-                    w_result <= m_result2; w_base <= m_base; w_ea <= m_ea; w_target <= m_target;
-                    w_trap <= m_trap_x; w_trap_data <= m_trap_xd; w_cb <= m_cb; w_v <= m_v;
-                    w_space <= m_space; w_be <= m_be; w_stdata <= m_stdata; w_c <= m_c;
-                    w_fperr <= m_fperr; w_cached <= m_cached_c; w_hit <= dc_m_hit; w_dirty <= dc_m_dirty;
-                    w_dperr <= dc_m_perr; w_stdw <= m_stdw; w_opflush <= 1'b0; w_stfill <= 1'b0;
-                    w_rpn <= m_rpn; w_hash <= m_hash; w_walk <= m_walk_ok;
-                    w_ld <= (m_c.size == 2'd3) ? dc_m_rdata : {32'd0, m_ld};   // an uncached load overwrites it at its ack
-
-                    m_valid <= e_valid; m_nul <= e_nul; m_err <= e_err; m_taken <= e_taken;
-                    m_nullify <= e_nullify; m_new_space <= e_taken && br_new_space; m_insn <= e_insn;
-                    m_iaoq_f <= e_iaoq_f; m_iaoq_b <= e_iaoq_b; m_iasq_f <= e_iasq_f; m_iasq_b <= e_iasq_b;
-                    m_result <= e_result; m_base <= ls_new_base; m_ea <= e_va; m_target <= br_target;
-                    m_trap <= e_trap; m_trap_data <= e_trap_data; m_cb <= alu_cb; m_v <= alu_v;
-                    m_be <= ls_be; m_stdata <= ls_wd_eff; m_c <= e_c;
-                    m_fperr <= e_fperr;
-                    m_space <= e_sp; m_hash <= e_hash; m_pl <= cur_pl; m_xlate <= e_xlate;
+                    w_valid <= m_valid; w_nul <= m_nul; w_opflush <= 1'b0; w_stfill <= 1'b0; w_tl <= m_tl;
+                    m_valid <= e_valid; m_nul <= e_nul;
                     m_need <= e_valid && !e_nul && e_xlate;
-                    m_ppl <= e_c.a_imm ? e_c.imm[1:0] : fa[1:0];
                     if (e_valid) begin
                         pending_nul <= e_nullify;
                         prev_taken  <= e_taken;
@@ -1108,25 +1312,12 @@ module pa_core
                 end
                 // ---- D -> E (or a bubble when D stalls)
                 if (adv) begin
-                    if (adv_d) begin
-                        e_valid <= d_valid;
-                        e_nul   <= e_valid ? e_nullify : pending_nul;
-                        e_bflag <= e_valid ? e_taken : prev_taken;
-                        e_err <= d_ferr; e_fperr <= d_fperr; e_insn <= d_insn; e_iaoq_f <= d_iaoq_f;
-                        e_itlb <= d_itlb; e_imp <= d_imp; e_type <= d_type;
-                        e_iaoq_b <= (e_redir && d_valid) ? redir_target : d_iaoq_b;
-                        e_iasq_f <= d_iasq_f;
-                        e_iasq_b <= (e_redir && d_valid && redir_new_space) ? redir_space : d_iasq_b;
-                        e_gra <= gra_d; e_grb <= grb_d; e_target <= d_target; e_c <= dc;
-                        e_pred <= d_pred;
-                        e_fa_sel <= fsel(dc.ra); e_fb_sel <= fsel(dc.rb);
-                        e_bp_ld <= bp_ld_a || bp_ld_b; e_bp_ld_a <= bp_ld_a; e_bp_ld_b <= bp_ld_b; e_sar_r <= d_sar;
-                        e_cb_sel <= d_cb_sel; e_v_sel <= d_v_sel; e_sar_sel <= d_sar_sel;
-                    end else begin
+                    if (adv_d) e_valid <= d_valid;
+                    else begin
                         e_valid <= 1'b0;
                         // a stalled delay slot still gets patched
                         if (e_redir && d_valid) begin
-                            d_iaoq_b <= redir_target;
+                            d_iaoq_b <= redir_target; d_btb <= 1'b0;
                             if (redir_new_space) d_iasq_b <= redir_space;
                         end
                     end
@@ -1134,20 +1325,98 @@ module pa_core
                 // ---- F2 -> D
                 if (adv_d) begin
                     d_valid <= f2_valid;
-                    d_insn <= f2_insn; d_ferr <= f2_err; d_fperr <= f2_perr;
-                    d_itlb <= f2_itlb; d_imp <= f2_imp; d_type <= f2_type;
-                    d_iaoq_f <= f2_iaoq_f; d_iasq_f <= f2_iasq_f; d_target_r <= f2_target;
                     d_iaoq_b <= d_redir ? d_target : f2_iaoq_b;   // the F2 instruction is D's delay slot
+                    // a slot whose back a redirect gives is no longer steered by the buffer
+                    d_btb <= f2_valid && f2_btb && !d_redir;
                     d_iasq_b <= f2_iasq_b;
                     if (e_redir) begin
                         // E's delay slot: D's instruction if D held one, else the one
                         // entering from F2; anything else is the wrong path
                         if (!d_valid && f2_valid && f2_iaoq_f == e_iaoq_b) begin
-                            d_iaoq_b <= redir_target;
+                            d_iaoq_b <= redir_target; d_btb <= 1'b0;
                             if (redir_new_space) d_iasq_b <= redir_space;
                         end else
                             d_valid <= 1'b0;
                     end
+                end
+            end
+            // ---- the return stack: a link to rp pushes, bv %r0(%rp) pops, as they leave E
+            // (a wrong-path push or pop only costs a later misprediction)
+            if (adv && e_valid && !e_nul && e_is_branch) begin
+                if (e_link_rp) begin
+                    ras[ras_sp] <= e_link_val;
+                    ras_sp <= ras_sp + 3'd1;
+                    if (ras_cnt != 4'd8) ras_cnt <= ras_cnt + 4'd1;
+                end else if (e_c.br == BR_BV && e_insn[25:21] == 5'd2 && e_insn[20:16] == 5'd0) begin
+                    ras_sp <= ras_sp - 3'd1;
+                    if (ras_cnt != 4'd0) ras_cnt <= ras_cnt - 4'd1;
+                end
+            end
+            // ---- the data registers of E, M and W. They move on W's hold as it would
+            // be without an interruption (`w_hold_nt`) and do not look at W's redirect:
+            // in the one cycle where that differs W takes an interruption or redirects,
+            // every valid bit above is cleared, and what these registers then hold is
+            // never used. So the interruption select (EIRR & EIEM, the vector, the
+            // trap) is in front of a dozen flip-flops, not of the pipeline's two
+            // thousand (cpu-timing.md 10).
+            if (!w_hold_nt) begin
+                w_err <= m_err; w_taken <= m_taken;
+                w_nullify <= m_nullify; w_new_space <= m_new_space; w_insn <= m_insn;
+                w_iaoq_f <= m_iaoq_f; w_iaoq_b <= m_iaoq_b; w_iasq_f <= m_iasq_f; w_iasq_b <= m_iasq_b;
+                w_result <= m_result2; w_sar5 <= m_sar5; w_cls <= m_cls; w_base <= m_base; w_ea <= m_ea; w_target <= m_target;
+                w_trap <= m_trap_x; w_trap_data <= m_trap_xd; w_cb <= m_cb; w_v <= m_v;
+                w_space <= m_space; w_be <= m_be; w_stdata <= m_stdata; w_c <= m_c;
+                w_fperr <= m_fperr; w_cached <= m_cached_c; w_hit <= dc_m_hit; w_dirty <= dc_m_dirty;
+                w_dperr <= dc_m_perr; w_stdw <= m_stdw;
+                w_rpn <= m_rpn; w_hash <= m_hash; w_walk <= m_walk_ok;
+                w_ld <= (m_c.size == 2'd3) ? dc_m_rdata : {32'd0, m_ld};   // an uncached load overwrites it at its ack
+
+                m_err <= e_err; m_taken <= e_taken;
+                m_nullify <= e_nullify; m_new_space <= e_taken && br_new_space; m_insn <= e_insn;
+                m_iaoq_f <= e_iaoq_f; m_iaoq_b <= e_iaoq_b; m_iasq_f <= e_iasq_f; m_iasq_b <= e_iasq_b;
+                m_result <= e_result; m_sar5 <= fa[4:0]; m_base <= ls_new_base; m_ea <= e_va; m_target <= br_target;
+                m_trap <= e_trap; m_trap_data <= e_trap_data; m_cb <= alu_cb; m_v <= alu_v;
+                m_be <= ls_be; m_stdata <= ls_wd_eff; m_c <= e_c;
+                m_fperr <= e_fperr; m_bht <= e_bht; m_cls <= e_cls;
+                m_space <= e_sp; m_hash <= e_hash; m_pl <= cur_pl; m_xlate <= e_xlate;
+                m_ppl <= e_c.a_imm ? e_c.imm[1:0] : fa[1:0];
+                // D's data registers, on the same hold (the valid bit, the IAOQ back and the
+                // target buffer's flag are with the valid bits above): what they hold after a
+                // cycle in which W redirects is never used, d_valid is cleared
+                if (!d_stall) begin
+                    d_insn <= f2_insn; dc <= f2_c; d_ferr <= f2_err; d_fperr <= f2_perr;
+                    d_rcr <= (f2_insn[31:26] == 6'h00 && f2_insn[12:5] == 8'h45) || f2_insn[31:26] == 6'h01 || f2_insn[31:26] == 6'h05;
+                    d_isfp <= f2_insn[31:26] == 6'h0C || f2_insn[31:26] == 6'h0E || f2_insn[31:26] == 6'h06 || f2_insn[31:26] == 6'h26 ||
+                              f2_insn[31:26] == 6'h09 || f2_insn[31:26] == 6'h0B;
+                    d_fpmlo <= (f2_insn[31:26] == 6'h09 || f2_insn[31:26] == 6'h0B) && f2_insn[4:0] < 5'd4;
+                    d_itlb <= f2_itlb; d_imp <= f2_imp; d_type <= f2_type;
+                    d_iaoq_f <= f2_iaoq_f; d_iasq_f <= f2_iasq_f;
+                    d_target_r <= f2_ret ? ras_pred : f2_target;
+                    d_ret <= f2_ret && ras_ok; d_bht <= f2_bht;
+                    d_bt_ok <= f2_bt == (f2_ret ? ras_pred : f2_target);
+                end
+                // E's data registers load whenever the pipeline moves, also while D stalls: E is
+                // a bubble then (e_valid, above) and they are loaded again when D's instruction
+                // moves; so D's hazard compares -> d_stall are not in front of their enables
+                begin
+                    e_nul   <= e_valid ? e_nullify : pending_nul;
+                    e_bflag <= e_valid ? e_taken : prev_taken;
+                    e_err <= d_ferr; e_fperr <= d_fperr; e_insn <= d_insn; e_iaoq_f <= d_iaoq_f;
+                    e_itlb <= d_itlb; e_imp <= d_imp; e_type <= d_type;
+                    // (E's redirect of its delay slot, as `redir_target` gives it when W does not redirect)
+                    e_iaoq_b <= (e_mispred && d_valid) ? (e_taken ? br_target : e_seq) : d_iaoq_b;
+                    e_iasq_f <= d_iasq_f;
+                    e_iasq_b <= (e_mispred && d_valid && e_taken && br_new_space) ? sr[e_c.sr] : d_iasq_b;
+                    e_gra <= gra_d; e_grb <= grb_d; e_target <= d_target; e_c <= dc;
+                    e_pred <= d_pred; e_bht <= d_bht; e_cls <= cls_of(dc, d_insn);
+                    e_sp_fix <= dc.tlb_fast ? (dc.tlb_i ? iiasq_f : isr) : dc.tlb_i ? sr[dc.sr] : sr[dc.s2];
+                    e_sp_short <= !dc.tlb_fast && !dc.tlb_i && dc.s2 == 2'd0;
+                    // steered but not predicted taken (and not E's delay slot, whose back E gives)
+                    e_bad <= d_valid && d_btb && !d_pred && !e_mispred;
+                    e_fa_sel <= fsel(dc.ra); e_fb_sel <= fsel(dc.rb);
+                    e_bp_ld <= bp_ld_a || bp_ld_b; e_bp_ld_a <= bp_ld_a; e_bp_ld_b <= bp_ld_b; e_sar_r <= d_sar;
+                    e_cb_sel <= d_cb_sel; e_v_sel <= d_v_sel; e_sar_sel <= d_sar_sel;
+                    e_xl <= d_xlate;
                 end
             end
             // ---- W state, the load data, the engine results
@@ -1169,8 +1438,7 @@ module pa_core
                 end else begin wst <= W_WFAIL; w_cr28_val <= wk_cr28; end
             end
             else if (wst == W_WALK_RD3 && dc_op_done) begin wst <= W_WFAIL; w_cr28_val <= pdir_w3; end
-            else if (wst == W_WALK_A && tlb_op_done) wst <= W_WALK_P;
-            else if (wst == W_WALK_P && tlb_op_done) wst <= W_REPLAY;
+            else if (wst == W_WALK_A && tlb_op_done) wst <= W_REPLAY;
             else if (wst == W_WAIT && d_ack) begin
                 wst <= W_DONE; w_ld <= (w_c.size == 2'd3) ? d_rdata : {32'd0, ld_data}; w_lderr <= d_err;
                 // the consumer in E took the (wrong) word from M: give it the real one instead of refetching it
@@ -1216,7 +1484,7 @@ module pa_core
             iiaoq_f <= w_iaoq_f; iiaoq_b <= w_iaoq_b;
             iiasq_f <= w_iasq_f; iiasq_b <= w_iasq_b;
             if (!w_before) iir <= w_insn;
-            if (!w_before && w_trap_data) begin isr <= w_space; ior <= w_ea; end
+            if (!w_before && w_trap_data && !w_tl) begin isr <= w_space; ior <= w_ea; end
         end
         psw <= psw_next;
         if (vec == TRAP_TOC) begin toc_mask <= 1'b1; toc_pend <= 1'b0; end

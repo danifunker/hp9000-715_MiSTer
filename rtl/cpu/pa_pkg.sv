@@ -61,7 +61,8 @@ package pa_pkg;
         IC_FILL, IC_FIC, IC_FICE, IC_RI2D, IC_RI2T, IC_WI2D, IC_WI2T, IC_RI1, IC_WI1
     } ic_op_e;
 
-    typedef enum logic [1:0] { TLB_INS_A, TLB_INS_P, TLB_PURGE, TLB_PURGE_ALL } tlb_op_e;
+    // TLB_INS_AP: the hardware walker's insert, address and protection in one operation
+    typedef enum logic [2:0] { TLB_INS_A, TLB_INS_P, TLB_PURGE, TLB_PURGE_ALL, TLB_INS_AP } tlb_op_e;
     typedef enum logic [3:0] {
         F_ADD, F_SUB, F_MPY, F_DIV, F_SQRT, F_CPY, F_ABS, F_CNVFF, F_CNVXF, F_CNVFX, F_CNVFXT,
         F_CMP, F_XMPYU, F_RND, F_RESERVED

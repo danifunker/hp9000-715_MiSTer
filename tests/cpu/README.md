@@ -179,7 +179,9 @@ arithmetic is exact with `fractions.Fraction` and rounded once to the
 destination format) and `predict_fpedge` (the eight stored words and the
 interruptions the vector takes). `unit_vectors.py fpmodel` turns the fp and
 fpedge vectors with the model's expectations into engine-level vectors for
-`verilator/tb/tb_fpu.cpp`.
+`verilator/tb/tb_fpu.cpp`: `make -C verilator tb_fpu` runs them through the
+sequential engine (`rtl/cpu/pa_fpu.sv`), `make -C verilator tb_fpdp` through
+the pipelined datapath (`rtl/cpu/pa_fpdp.sv` behind `tb/pa_fpdp_one.sv`).
 
 An expected word can be one of four things:
 
@@ -385,14 +387,55 @@ of each RAM group land the interrupt on the nullified branch.
 
 ## The perf suite
 
-`gen_perf` builds small kernels (strided loads and stores across the 128 KB
-D-cache, a load-use chain, an ALU loop, a load used by the next instruction,
-a 32 KB memcpy), copies each into RAM so code and data are cached, runs it
-twice and stores the CR16 deltas (run 1 cold, run 2 warm) and the iteration
-count. No reference: `python3 tests/cpu/perf_report.py LOG` prints ticks per
-run and per iteration; `docs/design/cpu-timing.md` keeps the history (fit 16
-onwards). Run it by hand: `make -C tests/cpu build/perf.bin && make -C
-verilator obj_dir_ct/perf.hex && verilator/obj_dir_ct/pipe/Vcputest_top
-+rom=verilator/obj_dir_ct/perf.hex --log perf.log`. The store kernel runs
-last: it leaves every line of the cache dirty, which would add a write-back
-to every later miss.
+`gen_perf` builds small kernels, copies each into RAM so code and data are
+cached, runs it twice and stores the CR16 deltas (run 1 cold, run 2 warm)
+and the iteration count. No reference: `python3 tests/cpu/perf_report.py LOG`
+prints ticks per run and per iteration; `docs/design/cpu-timing.md` keeps the
+history (fit 16 onwards, section 10 for the FP and OS kernels). Run it by
+hand: `make -C tests/cpu build/perf.bin && make -C verilator
+obj_dir_ct/perf.hex && verilator/obj_dir_ct/pipe/Vcputest_top
++rom=verilator/obj_dir_ct/perf.hex --log perf.log`.
+
+| Kernel | What it measures |
+|---|---|
+| `ld-stride32`, `ld-stride-use`, `st-stride32` | a D-cache miss per iteration (loads, a load used at once, stores) |
+| `ld-use-chain`, `alu-loop`, `memcpy-32k` | the load-use bubble, plain ALU code, a word copy |
+| `fadd-dep`, `fmpy-dep`, `fadd-sgl-dep` | eight operations each needing the one before: the FPU's latency |
+| `fadd-indep`, `fmpy-indep` | eight independent operations: the issue rate |
+| `fdiv-dbl`, `fdiv-sgl`, `fsqrt-dbl` | two divides / square roots |
+| `fcnv` | int -> double -> int through memory, as compiled code does it |
+| `fcmp-ftest` | compare, test and the nullified instruction, twice |
+| `daxpy-1k` | `y[i] += a * x[i]` over 1024 cached doubles |
+| `poly-horner`, `poly-fmpyadd` | Horner's rule (8 terms); the same shape with FMPYADD / FMPYSUB |
+| `whet-pa` | Whetstone's `pa()` as HP C A.10.32 compiled it (15 operations and a divide a round) |
+| `call-ret` | `bl` / `bv r0(rp)`, four calls a round |
+| `rfi-loop` | an interruption's exit: Q off, the IIA queues and IPSW written, `rfi` |
+| `tlb-walk` | a TLB miss served by the hardware walker per load (96 pages through 64 entries; nothing else misses) |
+| `code-64k` | 64 KB of straight-line code: an I-cache miss per line on the cold run |
+
+A kernel may carry `pre` lines (run from the ROM before the timed runs: the
+FP constants at 0x1E0000, the walk kernel's page table at 0x1F0000) and its
+own code address. The store kernel runs last: it leaves every line of the
+cache dirty, which would add a write-back to every later miss.
+
+## The fpseq suite
+
+Random streams of FP instructions (`gen_fpseq`): operations whose operands
+are the results just ahead of them, FMPYADD / FMPYSUB, loads and stores
+between them, compare / test, divides and square roots, the unimplemented
+exception with the trap 14 storm after it, and (the `-irq` groups) an
+interval-timer interrupt somewhere in the stream with the kernel-style
+return to the interrupted instruction. Every vector dumps the status,
+fr4-fr11, fr16-fr19, exception register 2, two counters and the scratch
+memory.
+
+There is no model for a stream and QEMU traps differently, so the reference
+is the log of the release core of 2026-10-18 (build 65: one FP operation at a
+time, issued at W) -- `ref/core65/fpseq.log`, made once with that core's
+simulator. Both FP units must agree with it word for word: the one that
+runs operations beside the pipeline, the default build's (`tests/run-cputest.sh
+fpseq`; `docs/design/cpu.md` 6.11.1), and the sequential one (`CORE=pipeseq
+tests/run-cputest.sh fpseq`, the build macro `PA_FPU_SEQ`), and so
+must any later change to the FP issue logic. Regenerate the reference only by building that commit
+(`git archive <build 65> rtl/cpu verilator/Makefile verilator/cputest`) and
+running `fpseq.hex` on it; never from the core under test.

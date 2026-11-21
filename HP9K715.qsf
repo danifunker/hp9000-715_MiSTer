@@ -49,6 +49,9 @@ set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION
 set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
 set_global_assignment -name ALM_REGISTER_PACKING_EFFORT MEDIUM
 set_global_assignment -name SEED 4
+# the sequential FP unit of build 65 (rtl/cpu/pa_fpunit_seq.sv) instead of the one that runs
+# operations beside the pipeline (docs/design/cpu-timing.md 10-11): uncomment
+# set_global_assignment -name VERILOG_MACRO "PA_FPU_SEQ=1"
 # a debug build (the event recorder, rtl/hp715.sv DBG_RECORDER): uncomment
 # set_global_assignment -name VERILOG_MACRO "HP9K715_DEBUG=1"
 

@@ -700,3 +700,737 @@ in that cycle the lookup was for nothing and `ic_lk_drop` keeps the I-cache
 from marking it valid (it trusts a valid lookup to be F1's: RPN compare
 only), so `reissue` looks F1 up again. No cycle cost except one in that rare
 overlap. cputest 13/13, cosim 8/8, run-rom PASS.
+
+## 10. The FPU beside the pipeline, and what an OS does (2026-11-19/20)
+
+The user's request of 2026-11-19: the CPU and the FPU "as fast as possible",
+every clock still met; "the core seems kind of slow when the OS is running".
+Branch `cpu-fpu-speed`.
+
+### 10.1 The baseline: build 65 on the board
+
+UnixBench (the portable harness, `../byte-unixbench` `portable-hpux1020-r1`,
+HP C A.10.32.30, `+O2 +DA1.1`) on HP-UX 10.20, build 65, the .92 board, full
+runs (10 passes; index against the SPARCstation 20-61 = 10):
+
+| Test | Result | Index |
+|---|---|---|
+| Dhrystone 2 (`ubench`, static) | 81,344 lps | 7.0 |
+| Whetstone double (`ubench`) | 15.1 MWIPS | 2.7 |
+| Arithoh / short / int / long / float / double | 2,987,471 / 4,440 / 4,670 / 4,671 / 5,361 / 5,356 lps | |
+| Tower of Hanoi | 1,426 lps | |
+| Dhrystone 2 / Whetstone (`ubrun`, shared libc) | 79,097 lps / 15.1 MWIPS | 6.8 / 2.7 |
+| Execl | 37.0 lps | 8.6 |
+| File copy 1024 / 256 / 4096 | 240 / 210 / 840 KBps | 0.6 / 1.3 / 1.4 |
+| Pipe throughput | 11,055 lps | 8.9 |
+| Context switching | 3,785 lps | 9.5 |
+| Process creation | 81.8 lps | 6.5 |
+| Shell scripts 1 / 8 | 63.9 / 8.4 lpm | 15.1 / 14.0 |
+| System call overhead | 19,585 lps | 13.1 |
+| Index (`ubrun`) | | 5.0 |
+
+Whetstone's ten-second pass by section (`ubench -v`):
+
+| Section | Rate | Time | Share |
+|---|---|---|---|
+| N1, N2, N6 floating point (array, `pa()`, `p3()`) | 5.0 / 3.8 / 2.5 MFLOPS | 0.05 + 0.53 + 3.27 s | 39 % |
+| N5 sin, cos, atan | 0.372 MOPS | 3.35 s | 33 % |
+| N8 exp, log, sqrt | 0.320 MOPS | 1.74 s | 17 % |
+| N3, N4, N7 integer (if-then-else, fixed point, assignments) | 24.5 / 6.9 / 10.5 MOPS | 0.06 + 0.68 + 0.26 s | 10 % |
+
+Nine tenths of it is FP: operations in line and inside libm. The static
+binary linked **`/usr/lib/pa1.1/libm.a`** (its `sin` is `b,l __math_dsin`, a
+symbol only that archive has; `fmpyadd` 174 times in the binary), so the
+library is not the reason. A real 715/64 is SPECint92 80.6 / SPECfp92 109.4
+(OpenPA) against the index machine's roughly 89 / 103: about 9 on integer and
+10-11 on FP would be parity. No period Whetstone figure for a 715 was found
+(the archives that have them could not be reached); a HP data sheet quotes
+77.5 "Dhrystone" for the 715/64 without the version.
+
+The file-copy rows (0.6-1.4) are the SCSI target / `hps_io` path, the same
+finding as the 11i install (section 9, `RESUME-20261015`): reported to the
+user as the system stream's item, not touched here.
+
+### 10.2 The perf suite's new kernels, on build 65's core
+
+`tests/cpu` `gen_perf` got FP kernels and the things an OS does
+(`tests/cpu/README.md` has the list). Cycles per iteration, warm:
+
+| Kernel | Build 65 | What it showed |
+|---|---:|---|
+| `fadd-dep`, `fmpy-dep`, `fadd-indep`, `fmpy-indep` (8 operations) | 96.0 | 12 cycles an operation whether or not it needs the one before: W, the operand read, the registered start, six engine states, done -- and the next FP instruction waiting in D all the while (S-012) |
+| `fdiv-dbl`, `fsqrt-dbl` (2 operations) | 131.9, 129.9 | 66 / 65 cycles each |
+| `fcmp-ftest` (2 compare / test / nullified) | 25.0 | 12.5 a pair |
+| `daxpy-1k` (5 instructions) | 30.1 | |
+| `poly-horner` (16 operations), `poly-fmpyadd` (8 pairs) | 200.0, 168.0 | 12.5 an operation, 21 a pair instruction |
+| `whet-pa` (15 operations and a divide) | 260.4 | |
+| `call-ret` (bl, slot, bv, slot) | 8.75 | 4.75 bubbles a call and return |
+| `rfi-loop` (rsm, 5 mtctl, rfi, branch) | 37.0 | every MTCTL holds D for three cycles; RSM and RFI flush |
+| `tlb-walk` (a walked load, 3 more instructions) | 35.2 | a walk is 31 cycles: the PDIR read 6, two TLB inserts of 8 each, the replay 7 |
+| `code-64k` (cold) | 3.13 per instruction | 17 cycles an I-cache line miss |
+
+### 10.3 The FPU
+
+**The design** (cpu.md 6.11): operations run beside the pipeline -- operands
+read in D, add / multiply in E, normalise in M, round in W -- and commit in
+W, in program order. D waits only for a source register that an operation or
+load ahead has not written. The unimplemented exception still traps the next
+FP instruction: by E's check, or by the same check as the instruction enters
+W when the operation that sets T committed while it was already past E.
+FDIV does 3 quotient bits a cycle, FSQRT 2 root bits. The pair instructions
+are two operations: the multiply goes ahead while the instruction waits a
+cycle in D. FTEST takes the compare bit of an FCMP still in M or W.
+
+**How it got its shape: five fits.** The first version read the operands in E
+and did classify + align / add + count + normalise / round in three stages.
+It passed every suite and missed 64 MHz by 5.6 ns: in this device (85 %
+full) a level of logic is 1.0-1.5 ns with its route, about twice what the
+plain LUT delay suggests, so a stage holds ten levels, not fifteen.
+
+| Fit | What | Core setup | ALMs | Worst FPU stage |
+|---|---|---:|---:|---|
+| build 65 | the release (sequential FPU) | +0.312 | 35,527 | |
+| 1 | operands read in E, three stages | -5.565 (TNS -6,973) | 35,711 | E: read + classify + compare + align + sticky, 20.5 ns |
+| 2 | four stages: read / classify / compare in D, add in E, count + shift in M, round in W; the pair instructions as two operations (three register-file copies again); the walker's single insert | -2.053 | 35,791 | W: round -> the write's select -> 6 MLAB arrays and the fr0-fr3 flip-flops, 17.5 ns; D -1.06; the T check in W in front of the trap vector -1.4 |
+| 3 | the result straight to the MLABs (singles in both halves, fr0-fr3 targets a cycle late, S-030); the sticky bit made in M; both distances beside the compare; the recurrence started on the opcode; the T check a flip-flop (`w_tl`); MTCTL / SSM / RSM (10.4) | -2.885 | 35,597 | D -1.88 (the decode in front of the read address: 4.5 ns), M -0.90 (a 58-bit priority chain synthesised as a chain) |
+| 4 | the decode in F2, registered into D; the zero counts as trees; FTEST's forward | -2.229 | 36,060 | D -1.07 (the distance clamp, four levels behind the subtract) |
+| 5 | the distance saturated in one level | -1.849 | 36,032 | D -0.96, M -0.53; every other FPU stage positive |
+
+From fit 3 on the worst paths are not the FPU's: the D-cache RAM's output
+mux -> `m_rdata` -> the M -> D bypass -> the ALU (a 3.6 ns hop from the RAM
+columns at X23-35 to the core at X60), F2 -> the I-cache address, `m_result`
+-> the TLB's `pg_hit`, `(eirr & eiem) != 0` -> `w_vec` -> `w_hold` -> the
+register file (4.3 ns across). The same paths that had +0.3 ns in build 65
+with seed 4 and -0.36 / -0.36 / -0.98 with seeds 1-3 (section 8): placement.
+The FPU's stage registers now move with `adv`, which ties another 900
+flip-flops to W's control.
+
+**Verification.** `tb_fpu` (3,924 vectors, QEMU's and the PCX-L model's);
+`fp`, `fpedge`; the new **`fpseq`** suite: 260 random streams of FP
+instructions (dependent operations, pair instructions, loads and stores,
+compare / test, divides, the unimplemented exception and its trap storm,
+timer interrupts in the stream) on build 65's core and on this one: the same
+6,330,600 instructions retired, the same 1,746 interruptions, every word
+equal. One difference was found the other way: build 65 compared the other
+half of the register too in `fcmp,sgl` (cpu-requests #11).
+
+### 10.4 Three things for the OS
+
+* **The walker inserts once.** `TLB_INS_AP` writes the address and the
+  protection word in one operation with the state IxTLBA + IxTLBP leave
+  (including the lock-out case); the TLB's engine reports done with its last
+  target instead of two states later; the PDIR read reports done with its
+  second doubleword. A walk: 31 -> 20 cycles.
+* **MTCTL serialises only what must be.** A write of IVA, EIEM, EIRR,
+  CR17-CR22 or a temporary (CR24-CR31) is used before W only by MFCTL and the
+  fast TLB inserts, so only those (and the memory-management group and DIAG)
+  wait in D for it; the PIDs, the CCR, the recovery counter, the timer and
+  the space registers hold everything as before.
+* **SSM / RSM / MTSM flush only for D or P.** The I, Q and R bits are used
+  in W alone, so masking interrupts no longer refetches the pipeline; their
+  GR result is now a late result (`late_rt`).
+
+`rfi-loop`: 37.0 -> 16.0 cycles.
+
+### 10.5 The perf suite, build 65 -> this branch
+
+| Kernel | Build 65 | Now | x |
+|---|---:|---:|---:|
+| `fadd-dep`, `fmpy-dep`, `fadd-sgl-dep` | 96.0 | 32.0 | 3.00 |
+| `fadd-indep`, `fmpy-indep` | 96.0 | 11.0 | 8.70 |
+| `fdiv-dbl` / `fdiv-sgl` | 131.9 / 132.0 | 46.1 / 26.1 | 2.86 / 5.05 |
+| `fsqrt-dbl` | 129.9 | 64.1 | 2.03 |
+| `fcnv` | 41.0 | 20.0 | 2.05 |
+| `fcmp-ftest` | 25.0 | 9.0 | 2.77 |
+| `daxpy-1k` | 30.1 | 13.1 | 2.30 |
+| `poly-horner` / `poly-fmpyadd` | 200.0 / 168.0 | 68.1 / 38.1 | 2.94 / 4.41 |
+| `whet-pa` | 260.4 | 81.7 | 3.19 |
+| `rfi-loop` | 37.0 | 16.0 | 2.31 |
+| `tlb-walk` | 35.2 | 24.2 | 1.45 |
+| `call-ret`, `code-64k`, the load / store / ALU kernels | | | 1.00 |
+
+cputest 14/14 (with `fpseq`), cosim 8/8, run-rom PASS.
+
+### 10.6 On the board
+
+HP-UX 10.20 boots multi-user (.92, 64 MB); UnixBench as in 10.1, the same
+binaries, full runs. (First measured on fit 5's build, which missed the
+slow-corner timing by 1.8 ns: a functional check and a first number.)
+
+| Test | Build 65 | This branch | x |
+|---|---:|---:|---:|
+| Dhrystone 2 (`ubench`) | 81,344 lps | 90,709 lps | 1.12 |
+| Whetstone double (`ubench`) | 15.1 MWIPS | 36.0 MWIPS | 2.38 |
+| -- N2 / N6 floating point | 3.8 / 2.5 MFLOPS | 12.3 / 5.1 MFLOPS | 3.2 / 2.1 |
+| -- N5 sin, cos / N8 exp, sqrt | 0.372 / 0.320 MOPS | 1.170 / 0.850 MOPS | 3.1 / 2.7 |
+| -- N4 fixed point | 6.9 MOPS | 13.7 MOPS | 2.0 |
+| Arithmetic short / int / long | 4,440 / 4,670 / 4,671 lps | 10,771 / 10,413 / 10,417 lps | 2.3 |
+| Arithmetic float / double | 5,361 / 5,356 lps | 26,175 / 19,059 lps | 4.9 / 3.6 |
+| Execl | 37.0 lps | 38.4 lps | 1.04 |
+| Pipe throughput | 11,055 lps | 11,682 lps | 1.06 |
+| Context switching | 3,785 lps | 4,354 lps | 1.15 |
+| Process creation | 81.8 lps | 83.1 lps | 1.02 |
+| Shell scripts 1 / 8 | 63.9 / 8.4 lpm | 65.7 / 8.5 lpm | 1.03 |
+| System call overhead | 19,585 lps | 21,150 lps | 1.08 |
+| File copy 1024 / 256 / 4096 | 240 / 210 / 840 KBps | 246 / 204 / 844 KBps | 1.00 |
+| Index (`ubrun`) | 5.0 | 5.6 | |
+
+Whetstone's results are the same to the last digit. Integer code gains too:
+PA-RISC 1.1 multiplies through the FPU (`xmpyu` between an FP store and a
+load), hence Dhrystone's 12 % and
+the arithmetic tests' 2.3x.
+
+### 10.7 Seven more fits, and what they showed
+
+Fits 6-12 took the unit apart from the core crossing by crossing, in this
+order: W's redirect no longer in front of the unit's stage enables (the
+kill is applied a cycle late to what the stages hold); the interlock
+`d_wait` a flip-flop worked out a cycle ahead; the FP store's source read in
+M and registered; the operands read while the instruction is in F2, with the
+last two commits kept beside the file (`lw`, `lw2`) so that the file can be
+written a cycle late; a front end that runs free (no enable from the core);
+and, in the core, the pipeline's data registers on `w_hold_nt` and E's
+translate flag registered (cpu.md 6.12).
+
+| Fit | Core setup |
+|---|---:|
+| 6 | -2.056 |
+| 7 | -2.277 |
+| 8 | -1.834 |
+| 9 | -2.836 |
+| 10 | -2.504 |
+| 11 | -2.023 |
+| 12 | -2.391 |
+| 5 with seed 1 | -1.838 |
+
+Every FPU-internal stage and every FPU <-> core crossing is positive from
+fit 10 on. The failing paths are
+the core's own -- the D-cache output -> the M -> D bypass -> the ALU, F2 ->
+the I-cache address, `m_result` -> the TLB's `pg_hit`, the interruption
+select -> `w_hold` -> the register file -- each a level or two of *route*
+longer than in the release. The calibration fits say why:
+
+| Tree | Core setup | ALMs | |
+|---|---:|---:|---|
+| build 65's sources, refitted here | +0.271 | 35,016 | |
+| build 65's FPU + the walker, MTCTL and SSM / RSM changes (`scratch/osonly`) | +0.018 | 35,510 | every clock met |
+| the pipelined FPU (fits 2-12) | -1.8 ... -2.9 | 35,600-36,100 | |
+
+The eight fits above were read wrongly at the time ("the pipelined unit is
+pulled into the core"); section 11 has what it was.
+
+## 11. What the fits did not survive: chained subtracters (2026-11-20)
+
+Fits 2-12 of section 10 and five more seeds of a faster *sequential* unit
+all missed 64 MHz by 2-3 ns, always in the integer core. Seeds moved the
+result by half a nanosecond; the gap was five times that. The cause was
+found by taking the tree apart one change at a time, each with one fit and
+the path report of `scratch/paths.tcl` (the 600 worst endpoints, one per
+endpoint, grouped into families).
+
+### 11.1 The experiments
+
+| Fit | Tree | Core setup | ALMs |
+|---|---|---:|---:|
+| b65 | build 65's sources, refitted here | +0.271 | 35,016 |
+| osonly | build 65's FPU + the walker, MTCTL and SSM / RSM changes (10.4) | +0.018 | 35,510 |
+| def14 | the sequential unit behind the new ports + every core-side change of cpu.md 6.12 | **+0.677** | 35,336 |
+| def15 | def14 + a faster sequential unit: divide 3 bits a cycle, square root 2, operands read in the commit cycle | -2.505 | 35,617 |
+| def15, seeds 1 / 2 / 3 / 5 | the same netlist | -2.980 / -2.501 / -2.155 / -3.261 | |
+| def16 | def14 + **only** the engine's 3-bit divide and 2-bit square root (the unit's registered hook-up as in def14) | -2.536 | 35,671 |
+| def17 | def16 + the redirect's + 4 beside the target (11.2) + the TLB's protection in LUT RAM (11.3) | -3.304 | 33,519 |
+| def18 | def17 with def14's one-bit engine | **+0.603** | 33,295 |
+| pipe13 | def18's core + the **pipelined** unit, its recurrence one bit a cycle | **+0.627** | 34,007 |
+| pipe14 | pipe13 + the radix-4 divide of 11.4 | **+0.267** | 34,199 |
+
+def14 -> def16 changes one file (`pa_fpu.sv`) and nothing between the FP
+unit and the core; def17 -> def18 changes it back. 2,150 ALMs less (def17)
+did not help: it is not area. Two of def15's 600 failing endpoints are in
+the FP unit; the rest are the core's own families:
+
+| Family | Endpoints | Worst |
+|---|---:|---:|
+| A: M / E bypass -> ALU -> branch condition -> `redir_target` -> + 4 -> the fetch unit's `nb`, `nf`, `f1/f2_iaoq_b`, D's `d_iaoq_b` | ~170 | -3.26 |
+| B: `m_base` / `m_result` -> E's address -> the TLB's compare -> `pg_hit` / `sel` | ~30 | -2.93 |
+| C: `d_iaoq_b` -> the I-cache RAM's address | several hundred | -1.47 |
+| D: `d_insn` -> the ALU's operand select | 6 | -1.70 |
+
+Family B has 4 ns of logic and 13-14 ns of wire, single hops of 2.0-2.4 ns:
+with 407 of the device's 553 M10K blocks in the caches, the logic that
+touches every RAM column only meets 64 MHz when the placer keeps it tight.
+**A recurrence that chains three 57-bit subtracters (or two 60-bit
+compare-subtracts) in one cycle** is, during placement, the longest thing in
+the design; the placer spends itself on it and the core's cluster comes out
+2-3 ns longer, whichever FP unit carries the recurrence. `pa_fpdp` had the
+same recurrence from fit 1 of section 10 on, which is what its twelve fits
+measured.
+
+Rule: no carry chain behind another in one cycle in this device, even far
+from the critical paths. Fitter settings and seeds are no answer (the
+project's are at their maximum already).
+
+### 11.2 The redirect's + 4 beside the target (family A)
+
+The fetch unit's next IAOQ back after a branch redirect was `redir_target +
+4`: an adder behind the E / D target select, behind the branch condition.
+The core now gives `redir_tp4` (and D's `redir_d_tp4` / `_tp8`) from adders
+of their own beside each target's: `e_target + 4`, `e_iaoq_b + 8`, `fb + (fa
+<< 3) + 4`, `fb + disp + 4`, `e_iaoq_f + 12 + (fa << 3)`; the privilege bits
+are the target's. No cycle changes; a simulation-only assertion in
+`pa_fetch` checks them against `redir_target + 4` on every redirect.
+
+### 11.3 The TLB's protection in LUT RAM
+
+The TLB was 5,059 ALMs, more than the integer core (4,412): each of the 64
+page entries had its 46 payload bits in flip-flops and its own four-way PID
+compare, so that the lookup needed no index. The paths that leave the
+payload have about 3 ns more room than the core's worst, so:
+
+* the **RPN stays** in flip-flops behind the one-hot select (it is in front
+  of the D-cache's tag compare);
+* the **protection** (`ar`, `aid`, T, D, B, U: 26 bits) is in two 32-entry
+  MLABs, read by the hit's index, which is encoded beside `pg_hit` in E and
+  registered; **one** PID compare behind the read (the block entries' as
+  before);
+* entries with the same tag (DR8 force-pointer inserts make them) hold the
+  same payload; `uniq` marks the lowest written by the last insert as the
+  one that answers, so the select is one-hot and the index exact (STUBS
+  S-031 for the one case that differs).
+
+TLB 5,059 -> about 2,900 ALMs; the machine 35,671 -> 33,519 (85 % -> 80 %).
+
+### 11.4 Two quotient bits a cycle without a chain
+
+The pipelined unit's recurrence has its bits per cycle as settings
+(`PA_FP_DIVB`, `PA_FP_SQB` in `pa_fpdp.sv`). `PA_FP_DIVB = 2`, the default,
+is a radix-4 step: `4r - 2b`, `4r - 4b` and `4r - 6b` subtracted side by
+side and the largest non-negative one taken -- the depth of the one-bit step
+(one subtract and a select). The odd first bit (57 and 27 quotient bits) is
+a one-bit step, during which 3b is added up. The double divide's recurrence
+takes 29 cycles (19 with the chain, 57 at one bit), the single's 14. The square root is still one bit a
+cycle (STUBS S-032).
+
+### 11.5 The default build (fit pipe14)
+
+`pa_cpu` now takes the **pipelined** FP unit by default; `PA_FPU_SEQ` selects
+build 65's sequential one (`CORE=pipeseq`, `FPU=seq tests/run-rom.sh`).
+
+Fit pipe14: **every clock met** -- core setup +0.267, HDMI +0.253, pixel
+clock +1.048, worst hold +0.101, no negative slack -- 34,199 ALMs (82 %).
+
+| Kernel (cycles per iteration, warm) | Build 65 | pipe14 | x |
+|---|---:|---:|---:|
+| `fadd-dep`, `fmpy-dep`, `fadd-sgl-dep` | 96.0 | 32.0 | 3.00 |
+| `fadd-indep`, `fmpy-indep` | 96.0 | 11.0 | 8.70 |
+| `fdiv-dbl` / `fdiv-sgl` | 131.9 / 132.0 | 66.1 / 36.1 | 2.00 / 3.65 |
+| `fsqrt-dbl` | 129.9 | 120.1 | 1.08 |
+| `fcnv` / `fcmp-ftest` | 41.0 / 25.0 | 20.0 / 9.0 | 2.05 / 2.77 |
+| `daxpy-1k` | 30.1 | 13.1 | 2.30 |
+| `poly-horner` / `poly-fmpyadd` | 200.0 / 168.0 | 68.1 / 38.1 | 2.94 / 4.41 |
+| `whet-pa` | 260.4 | 91.7 | 2.84 |
+| `rfi-loop` / `tlb-walk` | 37.0 / 35.2 | 16.0 / 24.2 | 2.31 / 1.45 |
+| the load / store / ALU / call kernels | | | 1.00 |
+
+On the board (.92, HP-UX 10.20, the binaries and runs of 10.1; the build
+that meets timing, not fit 5's):
+
+| Test | Build 65 | def18 (sequential FPU) | pipe14 |
+|---|---:|---:|---:|
+| Dhrystone 2 (`ubench`, steady passes) | 81,344 lps | 81,700 | **90,200** |
+| Whetstone double (`ubench`) | 15.1 MWIPS | 15.1 | **33.2** |
+| -- N2 / N6 floating point | 3.8 / 2.5 MFLOPS | | 11.0 / 4.5 |
+| -- N5 sin, cos / N8 exp, sqrt | 0.372 / 0.320 MOPS | | 1.136 / 0.755 |
+| Arithmetic short / int / long | 4,440 / 4,670 / 4,671 lps | | 9,188 / 8,921 / 8,923 |
+| Arithmetic float / double | 5,361 / 5,356 lps | | 21,638 / 14,597 |
+| Dhrystone 2 / Whetstone (`ubrun`) | 79,097 / 15.1 | 79,255 / 15.1 | 87,554 / 33.8 |
+| Execl | 37.0 lps | 38.6 | 37.6 |
+| File copy 1024 / 256 / 4096 | 240 / 210 / 840 KBps | 245 / 212.5 / 844 | 241 / 208 / 836.5 |
+| Pipe throughput | 11,055 lps | 11,402 | 10,899 |
+| Context switching | 3,785 lps | 4,272 | 4,218 |
+| Process creation | 81.8 lps | 84.4 | 84.1 |
+| Shell scripts 1 / 8 | 63.9 / 8.4 lpm | 64.7 / 8.4 | 65.4 / 8.5 |
+| System call overhead | 19,585 lps | 20,777 | 20,928 |
+| Index (`ubrun`) | 5.0 | 5.2 | **5.5** |
+
+(The first Dhrystone passes of a run started right after boot are slow while
+HP-UX finishes starting; `ubench`'s own average includes them.)
+
+Gates on this tree: cputest 14/14 with either FP unit, run-rom PASS, HP-UX
+multi-user and both benchmark runs on the board.
+
+### 11.6 Open
+
+* The square root at one bit a cycle (S-032); a radix-4 root step the same
+  way as the divide's.
+* Families A-C still close by a few tenths: the late branch condition as the
+  last select in front of the fetch registers (A), a small first-level TLB
+  in E with the 64-entry compare a cycle later on its miss (B).
+* `verilator/tb` `tb_fpdp` (the datapath alone) crashes at start, with the
+  original recurrence too; the suites and `fpseq` cover the unit meanwhile.
+
+## 12. Branch prediction, and what 80 MHz would take (2026-11-20)
+
+### 12.1 A return stack and a history table (fit bp1)
+
+A branch that redirects from E costs 3 bubbles, one that D predicts costs 1
+(`call-ret`: 17 of a loop's 35 cycles were bubbles). D predicted only BL,
+GATE and backward conditional branches. Two predictors now feed the same D
+redirect; neither changes what E does with a wrong prediction:
+
+* **Return stack**: 8 entries. A link to `rp` (BL, BLR, GATE) pushes its link
+  value as it leaves E, `bv %r0(%rp)` pops. A `bv %r0(%rp)` in F2 takes the
+  top as its target (`d_target_r`), D predicts it, and E compares the register
+  with it (`e_ret_target`: no adder, the index is GR0).
+* **History table**: 128 two-bit counters in four 32-entry MLABs, indexed by
+  IAOQ bits 2-8, read while the branch is in F2. A counter says how often the
+  branch went *against* the static rule (backward taken, forward not): 2 or 3
+  flips D's prediction. Updated from M's registers (the write is idempotent
+  while M holds), so the ALU's condition is not in front of the RAM's write.
+
+| Kernel (cycles per iteration) | pipe14 | bp1 | x |
+|---|---:|---:|---:|
+| `call-ret` | 8.75 | 6.75 | 1.30 |
+| `br-fwd-taken` (new: a forward branch always taken) | 8.00 | 6.00 | 1.33 |
+| `br-alternate` (new: taken, not taken, ...) | 7.00 | 7.50 | 0.93 |
+| every other kernel | | | 1.00 |
+
+Fit bp1: every clock met, core setup +0.270, HDMI +0.298, hold +0.254;
+34,477 ALMs. cputest 14/14 (both FP units), cosim 8/8, run-rom PASS. On the
+board (.92, HP-UX 10.20): **Dhrystone 96,900 lps** (build 65: 81,344; pipe14:
+90,200), Whetstone 34.3 MWIPS, system call overhead 21,336 lps, index 5.6.
+
+### 12.2 The clock: measured, not changed
+
+The clock is one setting now (`scratch/setclk.py MHZ` writes the PLL's two
+outputs, the SDRAM clock's 270-degree shift and the three `CLK_HZ`); the
+machine stays at 64 MHz.
+
+| Fit | Constraint | Core setup | Reached |
+|---|---:|---:|---:|
+| f80 (measurement only) | 12.500 ns | -2.218, TNS -1,900 | 14.72 ns = 67.9 MHz |
+| f68 | 14.706 ns | -0.931 | 15.64 ns = 63.9 MHz |
+
+The two do not agree: a fit lands between 14.7 and 15.6 ns whatever it is
+asked for, so 64 MHz is met with little to spare and 68 MHz is not there
+without shorter paths. At 12.5 ns the failures are not one family but all of
+them at -1.2 ... -2.2 ns: the space register select -> the TLB's compare ->
+the hit index; the D-cache RAM -> the bypass -> the ALU's operand registers;
+D's decode -> the operand select; the L1 I-cache -> F2; D's decode -> the
+I-cache RAM's address; and `nf` -> the I-cache RAM's address, a register to a
+RAM with nothing but wire between. 80 MHz is another pipeline stage in the
+fetch, the TLB lookup and the load path, not a cut.
+
+## 13. The branch target buffer (2026-11-20, fit rc1)
+
+### 13.1 What it does
+
+D's prediction costs one bubble per taken branch. A 64-entry buffer in the
+fetch unit ({valid, address bits 8-15, target} in LUT RAM, read with F1's
+address) removes it: when F1's instruction has an entry and its delay slot
+is issued, the slot gets the target as its IAOQ back and the next fetch is
+the target -- branch, slot, target. PA-RISC's delay slot gives the lookup a
+whole cycle. The core checks every use:
+
+* a branch D predicts whose buffered target equals D's target (compared a
+  stage early, `d_bt_ok`) needs no redirect (`d_follow`);
+* a wrong or missing target redirects from D as before and writes the entry;
+* an instruction that was steered and is not predicted taken (an address
+  alias, a history-table flip, a branch behind a branch) is flagged
+  (`e_bad`) and E redirects to its successor and clears the entry. D does
+  not predict in the cycle E does that (E's redirect wins in the fetch unit).
+
+Nothing read from the RAM goes unchecked: an entry read in the cycle it is
+written is undefined in the device, so target + 4 is added behind the read
+and not stored. The return stack's top is forwarded from a link still in E
+(with no bubble a callee's first instruction is in F2 while its call is in
+E).
+
+### 13.2 What it found: a delay slot run twice (cpu-requests #12)
+
+Every suite passed, and on the board HP-UX 10.20 came up with `inetd`
+killed by "SIGSEGV for stack growth failure", `getkinfo` by SIGILL and no X
+server -- at the same place every time. Found on the board, not in
+simulation (no HP-UX image on the build machine):
+
+* the buffer switched off (a macro): HP-UX boots; so not the other two
+  changes of this fit (below);
+* the buffer's behaviour selected from spare OSD status bits (one build,
+  the config file rewritten and the core reloaded for each try): steering
+  with D never trusting it still fails, so not the zero-bubble timing;
+  entries for BL only: boots; for `bv` returns only: boots; for
+  **conditional branches only: fails**.
+
+A branch to itself with the work in its delay slot (`addib,>= -1,%r24,.`
+with a `stbs,ma` behind it: HP-UX's memory-clear loops) is fetched branch,
+slot, branch, slot once the buffer steers it. On a redirect the fetch unit
+looks for "the slot" by address among what it will still hold, but not at
+the instruction F2 hands to D in that cycle; it found the next iteration's
+copy of the slot and kept it too: one store too many per redirect. The flaw
+was in the fetch unit before (cpu-requests #10 was its E-side cousin); it
+needs the slot's address fetched again within two instructions, which only
+the buffer produces. Fixed in `pa_fetch` (`slot_found`, `d_issue`).
+
+What stays in the tree for it: the perf kernel `br-self-slot`; the test
+bench's **duplicate-retire check** (an address retired twice in a row with no
+interruption between fails the suite); the macros `PA_BTB_OFF`,
+`PA_BTB_NOTAG` (every entry matches: wrong steering all the time) and
+`PA_BTB_NOTRUST` (D always redirects), with which `br-self-slot` showed
+8,188 duplicate retires before the fix and none after; the suites pass 14/14
+under both.
+
+### 13.3 Two cuts that came with it
+
+The buffer's first fit missed by 22 ps in one path, E's explicit space
+register select -> the TLB's compare -> the hit index. So the s field's and
+the sr field's space registers are read in D and registered (`e_sr_s2`,
+`e_sr_i`; BLE now holds the memory-management group in D as MTSP holds
+everything), and the hit index is encoded in M from the registered one-hot
+select, where the protection's read has 2.5 ns to spare.
+
+### 13.4 Results
+
+| Kernel (cycles per iteration) | bp1 | rc1 | x |
+|---|---:|---:|---:|
+| `ld-stride32`, `st-stride32` | 5.0 | 4.0 | 1.25 |
+| `ld-use-chain` | 4.0 | 3.0 | 1.33 |
+| `alu-loop`, `ld-stride-use` | 7.0 | 6.0 | 1.17 |
+| `memcpy-32k` | 6.0 | 5.0 | 1.20 |
+| `call-ret` | 6.75 | 5.5 | 1.23 |
+| `br-fwd-taken` / `br-alternate` | 6.0 / 7.5 | 4.0 / 6.0 | 1.50 / 1.25 |
+| `fadd-indep`, `fcmp-ftest`, `daxpy-1k` | 11.0 / 9.0 / 13.1 | 10.0 / 8.0 / 12.1 | 1.10 / 1.12 / 1.08 |
+
+Fit rc1: every clock met -- core setup +0.177, HDMI +0.252, hold +0.254;
+34,419 ALMs. cputest 14/14 (both FP units), cosim 8/8, run-rom PASS.
+
+On the board (.92, HP-UX 10.20, the binaries of 10.1; the fixed build with
+the debug switch still in, 71 ps short; rc1 itself booted for the timings
+below):
+
+| Test | Build 65 | rc1 tree | |
+|---|---:|---:|---:|
+| Dhrystone 2 (`ubench`) | 81,344 lps | 101,076 | 1.24 |
+| Whetstone double (`ubench`) | 15.1 MWIPS | 35.6 | 2.36 |
+| Arithoh | 2,987,471 lps | 4,495,450 | 1.50 |
+| Arithmetic short / int / long | 4,440 / 4,670 / 4,671 lps | 9,355 / 9,078 / 9,087 | 2.0 |
+| Arithmetic float / double | 5,361 / 5,356 lps | 21,768 / 14,665 | 4.1 / 2.7 |
+| Tower of Hanoi | 1,426 lps | 1,635 | 1.15 |
+| Dhrystone 2 / Whetstone (`ubrun`) | 79,097 / 15.1 | 96,610 / 36.1 | 1.22 / 2.39 |
+| Execl | 37.0 lps | 39.0 | 1.05 |
+| File copy 1024 / 256 / 4096 | 240 / 210 / 840 KBps | 247.5 / 224 / 847.5 | 1.0 |
+| Pipe throughput | 11,055 lps | 11,611 | 1.05 |
+| Context switching | 3,785 lps | 4,387 | 1.16 |
+| Process creation | 81.8 lps | 85.1 | 1.04 |
+| Shell scripts 1 / 8 | 63.9 / 8.4 lpm | 68.4 / 8.9 | 1.07 |
+| System call overhead | 19,585 lps | 22,380 | 1.14 |
+| Index (`ubrun`) | 5.0 | **5.8** | |
+
+Boot, core load to the login screen (a screenshot every 5 s with
+`misterkvms-cli`, `scratch/boottime.py`): HP-UX 10.20 on .92 after a clean
+shutdown, build 65 180 s and 215 s (the second with 35 s more before the
+kernel's first output), rc1 165 s twice -- 60 s of ROM and kernel load
+either way, then 120 s against 105 s of start-up scripts. HP-UX 11.11 on
+the second board (.143): build 65 501 s and 481 s, rc1 526 s: disk-bound,
+no gain (and no hang there with either).
+
+## 14. Towards a faster clock: five cuts, and where the design sits (2026-11-20)
+
+The user's aim: 80 MHz later, a step now. The clock is one setting
+(`scratch/setclk.py`); `scratch/fitclk.sh MHZ TAG [EXTRA]` fits at a rate
+with extra setup uncertainty during the fit only and analyses the result
+again with the project's own constraints.
+
+### 14.1 The cuts (none costs a cycle; the perf suite is identical)
+
+| Cut | What |
+|---|---|
+| The decoder in F2 | `pa_decode` works on F2's word and its control word is registered into D with the instruction (`dc`): D starts from flip-flops. It was in front of the operand select and of the prediction decision that selects the I-cache's lookup address |
+| The I-LAB's request registered | `it_space` / `it_vpn` pass a register in the core before the TLB's compare (the path from the fetch unit was the longest at 72 MHz); the refill comes a cycle later, `it_ack` still checks the request against the registered tag |
+| MTSAR's value in registers of its own | `m_sar5` / `w_sar5` (the instruction's source register) forward the shift amount, not `m_result[4:0]`: the shifter's result into `m_result` and `m_result` into the shift amount were one loop for the retimer |
+| D's data registers on `w_hold_nt` | the word, its control word, the front address and the prediction's inputs move on W's hold as it would be without an interruption, like E's, M's and W's (section 10); the valid bit, the IAOQ back and the buffer flag stay on `adv_d` |
+| E's space selected in D | every case but the short pointer's (the s field, the sr field, IIASQ / ISR of the fast inserts) is selected in D into `e_sp_fix`; E picks between that and `sr[4 + base{0:1}]` |
+
+### 14.2 Measurements
+
+| Fit | Tree | Asked | Core setup | Reached |
+|---|---|---:|---:|---:|
+| f80 | bp1 (section 12) | 12.500 ns | -2.218, TNS -1,900 | 14.72 ns |
+| f68 | bp1 | 14.706 | -0.931 | 15.64 |
+| f72 | rc1 (section 13) | 13.889 | -1.144, TNS -192 | 15.03 |
+| f72b | + the first two cuts | 13.889 | -0.367, TNS -3 | 14.26 |
+| f70 | the same | 14.286 (+0.4 during the fit) | -0.349 | 14.64 |
+| f70b | + MTSAR | 14.286 (+0.4) | -0.571 | 14.86 |
+| f70c | + all five | 14.286 (+0.4) | -0.398 | 14.68 |
+| f68b | all five | 14.706 (+0.4) | -0.589 | 15.30 |
+| f68c | all five | 14.706 (+1.0) | -0.467 | 15.17 |
+| rc2 | all five | 15.625 (64 MHz) | +0.105, every clock met (HDMI +0.386, hold +0.188; 34,292 ALMs) | |
+
+The first two cuts are visible (TNS -192 -> -3 at the same request). After
+that every fit is limited by a different path -- the shift amount's loop,
+the stall into D's enables, the space select -> the TLB's compare, the
+hazard compares -> `d_stall` -> E's operand registers, the D-cache -> the
+bypass -> the ALU's operand select, the slot compare -> the I-cache's
+address -- all within half a nanosecond of each other, and the reached
+period moves between 14.3 and 15.3 ns from fit to fit with no relation to
+what was asked. The stages are evenly loaded at about 14.8 ns (67.5 MHz):
+there is no path left to cut, and **68 MHz cannot be promised**; the machine
+stays at 64 MHz.
+
+### 14.3 What 70 and 80 MHz take
+
+Not cuts but logic moved between stages, each with its price:
+
+* **The TLB out of E** (every fit has it near the top): a two-entry
+  first-level data TLB compared in E, the 64-entry compare from a registered
+  address a cycle later on its miss. A cycle on a small share of the loads
+  and stores.
+* **A load's result a cycle later** for the instruction right behind it
+  (today it is used with no bubble: D-cache read, store forward, align and
+  bypass in one M cycle into E's operand registers). About 2-3 % of the
+  cycles of integer code.
+* **The I-cache's lookup address** without D's slot compare and D's early
+  lookup in front of it (the target buffer has made the early lookup rare):
+  a bubble on the D redirects that are left.
+* **D's stall** (`ld_use`, the serialising instructions, the FP interlock)
+  worked out a cycle ahead from F2's control word, as the FP unit's already
+  is.
+
+With those four the stages should sit near 13 ns (75 MHz). 80 MHz
+(12.5 ns) needs the fetch path as well: at 12.5 ns even `nf` -> the
+I-cache RAM's address, a register and wire, missed by 1.5 ns (section 12),
+so the I-cache's lookup would have to become a stage of its own -- one more
+bubble on every redirect that the target buffer does not cover.
+
+## 15. The TLB out of E, and the night of 2026-11-21
+
+The first of section 14.3's four, tried in full, with the others measured
+beside it. In short: **the first-level data TLB works and passes every
+gate, but it is not in the default tree** -- at 64 MHz it costs cycles and
+buys nothing, and at 72 MHz it did not move the reached period out of the
+fit-to-fit spread. What stays is a **four-entry I-LAB** and three more cuts
+without a cycle cost (tree rc3). The full D-LAB tree is kept in
+`scratch/rtl-ia` for the day the clock is raised.
+
+### 15.1 The D-LAB (`scratch/dlab.py`, `dlab_split.py`, `dl2.py`, `dl8.py`, `dlx.py`)
+
+Eight entries {space, vpn} -> {rpn, the protection payload} compared in E
+in place of the 64-entry TLB. On a miss the instruction waits two cycles in
+M (`m_tw`, `m_tw2`): the TLB compares M's *registered* address, its answer
+is written into the D-LAB, and M translates from the D-LAB only -- so a TLB
+miss, a protection trap and the hardware walker are all taken from the
+same place as before, two cycles later. What it took to get right:
+
+| Version | What was wrong | Found by |
+|---|---|---|
+| v1: W held for the wait cycle | an uncached access behind the waiting instruction was made twice -- HP-UX's SCSI driver broke on the board, the suites passed | the board; then `PA_DLAB_STRESS` (every lookup misses): every suite failed |
+| fixed: W drains while M waits | `adv = !w_hold && !m_tw && !m_tw2`; W's valid bit falls, its data registers freeze; the D-cache re-reads for M (`m_reread`) | |
+| dl2: two wait cycles | `w_valid` lacked `!m_tw2`: instructions retired twice | the test bench's duplicate-retire check |
+| dl8: eight entries, invalidated by tag | HP's ROM TLB self-tests 0x1094-0x1096 failed (an insert over a live entry with another tag left the old translation in the D-LAB) | `tests/run-rom.sh` |
+| dlx: invalidated by the TLB entry's index | each D-LAB entry remembers which UTLB / block entry it came from (`dl_src`, `dl_blk`); `pa_tlb` reports every entry it writes or purges (`ev_we`, `ev_idx`, `ev_all`) and the second hit of a duplicate (`use2`); a write of a PID register clears all (`dl_inval`) | |
+
+The rule the first row teaches is in the memory notes too: **never hold W
+from outside its own state machine** -- W's hold is what makes an I/O
+access happen once.
+
+### 15.2 The other changes of the night
+
+| Change | Script | What | Cycles |
+|---|---|---|---|
+| cut3 a | `cut3.py` | the delay slot of a D redirect identified by its position (the instruction behind the branch) instead of an address compare in front of the I-cache's address | none |
+| cut3 b | `cut3.py` | E's data registers no longer gated by `d_stall` (the valid bit is) | none |
+| cut4 | `cut4.py` | D's stall from class bits registered with the control word (`e_cls`, `m_cls`, `w_cls`, `d_rcr`, `d_isfp`, `d_fpmlo`); the fetch unit's advance and the D-cache's lookup enable on `w_hold_nt` | none |
+| iaddr | `iaddr.py` | the I-cache's lookup address chosen by early conditions (`lk_tgt`, `f1_wait_lk`); only the read enable keeps F1's hit. A re-lookup of F1 waits a cycle when D redirects in that cycle | none measurable |
+| ilab4 | `ilab4.py` | **the I-LAB with four entries** instead of one | fewer |
+| ldw | `ldw.py` | macro `PA_LD_W`, off: a load's result is not forwarded out of M, the instruction behind it waits a cycle (section 14.3's second) | +2-3 % when on |
+
+The I-LAB is the finding. Section 14's register in the I-LAB's request had
+made every refill a cycle longer, and HP-UX's code calls across pages all
+the time: rc2's Dhrystone on the board was 95.7k against rc1's 101k, while
+the perf suite -- whose kernels each sit on one page -- showed nothing.
+With four entries the refills all but disappear (the `tlb-walk` kernel is
+the only one that moves: 27.25 -> 23.25 cycles).
+
+### 15.3 Measurements at 72 MHz
+
+`scratch/measure.sh TAG 72` (a full fit at 13.889 ns, the result in
+`scratch/measure.log`, the failing paths by family in
+`scratch/families-TAG.txt`). One fit each, so differences under half a
+nanosecond mean nothing (section 11).
+
+| Fit | Tree | Core setup | TNS | Reached | ALMs |
+|---|---|---:|---:|---:|---:|
+| f72 | rc1 (section 13) | -1.144 | -192 | 15.03 ns | |
+| f72b | + the first two cuts of section 14 | -0.367 | -3 | 14.26 | |
+| f72c | rc2 + D-LAB (4 entries, 1 wait cycle) | -1.003 | -77.5 | 14.89 | 35,301 |
+| f72d | + cut3 | -0.810 | -8.9 | 14.70 | 35,121 |
+| f72e | + cut4 | -1.204 | -19.0 | 15.09 | 35,248 |
+| f72f | + W drains (the SCSI fix) | -0.452 | -9.7 | 14.34 | 35,239 |
+| f72g | + two wait cycles | -1.169 | -36.5 | 15.06 | 34,883 |
+| f72h | + 8 entries, exact invalidation | -1.023 | -16.2 | 14.91 | 35,230 |
+| f72i | the same with `PA_LD_W` | -0.551 | -9.8 | 14.44 | 35,061 |
+| f72j | + ilab4, iaddr (`scratch/rtl-ia`) | -0.678 | -16.5 | 14.57 | 35,648 |
+| f72k | the same with `PA_LD_W` | -1.046 | -46.7 | 14.93 | 35,312 |
+
+Eleven fits between 14.26 and 15.09 ns, and the best of them is still the
+tree *before* the D-LAB. Each change does remove the family it aims at
+from the list -- after the D-LAB the TLB compare behind E's adder is gone,
+after iaddr D's slot compare in front of the I-cache -- and the next
+family, a few tenths behind, takes its place. In f72j and f72k the top is
+the fetch loop itself: F1's address -> the I-LAB's four compares -> ready
+-> issue -> the I-cache's read enable and F1's next address. So section
+14.2's conclusion stands a second time, now with two of 14.3's four moves
+made: **the stages are level at about 14.5-15 ns and single moves do not
+show**; 70 MHz would need all four together plus the fetch loop, and then a
+board that is checked at the new SDRAM rate.
+
+One more cut is known for that loop and not made: one *current* I-LAB entry
+compared in F1 as before, the other three behind it, swapped in a cycle
+later on a page change (a cycle per change instead of none, against two or
+three for a refill).
+
+### 15.4 On the board (HP-UX 10.20, 64 MHz, `ubench -v -i 3` / `ubrun -v -i 3`)
+
+| Build | Tree | Dhrystone lps | Whetstone MWIPS | System calls lps | Index |
+|---|---|---:|---:|---:|---:|
+| 65 | the release | 81,344 | 15.1 | 19,585 | 5.0 |
+| rc1 | section 13 | 101,000 | 35.6 | 22,395 | 5.8 |
+| rc2 | + the five cuts of section 14 | 95,700 (one pass) | | | |
+| sp64 | rc2 + D-LAB, 4 entries, 1 wait cycle | 94,915 | 35.1 | 19,888 | 5.7 |
+| dx | D-LAB, 8 entries, exact, 2 wait cycles | 94,628 | 35.2 | 20,078 | 5.5 |
+| il64 | dx + ilab4 | 106,798 | 36.3 | 21,250 (steady passes) | 5.5 (polled) |
+| **rc3** | **rc2 + cut3 a/b, cut4, ilab4, iaddr; no D-LAB** | **110,365** | **36.4** | **22,214** | **5.9** |
+
+(Dhrystone and Whetstone from `ubench`; system calls and the index from
+`ubrun`, whose own Dhrystone line is lower as before: 97.6k for rc3.)
+
+* The four-entry I-LAB is worth 12-15 % on Dhrystone under HP-UX (rc2 ->
+  rc3, dx -> il64) and takes back what section 14's request register cost,
+  with interest.
+* The D-LAB costs 3 % on user code (il64 against rc3) and about 5 % on
+  kernel-heavy code (system calls, pipes): HP-UX writes the PID registers
+  on every system call and context switch, and each write empties it.
+  Comparing the PIDs at use instead of clearing would take that back; it is
+  not done, since the D-LAB has nothing to offer at 64 MHz.
+* **A login during a run spoils it.** il64's system-call passes dipped from
+  21k to 14-18k whenever the script polled by telnet;
+  `scratch/boardbench.sh` now starts the run, stays away for 16 minutes and
+  only then looks for the DONE file.
+
+### 15.5 Fit rc3 (the tree in `rtl/cpu`)
+
+64 MHz, the project's own constraints, no seed chosen: core setup
+**+0.635 ns**, HDMI +0.076, the worst hold +0.240, no negative slack on any
+clock; 34,569 ALMs (82 %). Gates: 14/14 suites (also with `PA_BTB_NOTAG`,
+`PA_BTB_NOTRUST`, and `CORE=pipeseq`), cosim 8/8, HP's ROM to
+`BOOT_ADMIN>`, HP-UX 10.20 multi-user on the board. Results in
+`results-20261121/`.
+
+### 15.6 Open
+
+* 70 MHz and beyond: the D-LAB tree (`scratch/rtl-ia`, every gate passed)
+  with the PID compare at use, `PA_LD_W`, the current-entry I-LAB of 15.3
+  and D's stall a cycle ahead, all in one tree -- then the SDRAM and the
+  board at the new rate. Not one at a time: 15.3 shows that single moves
+  cannot be told from the fit's own spread.
+* cpu-requests #13 (the ITLB-miss answer race) is still open.
+* `tb_fpdp` crashes in Verilator with any settings; the FP unit is covered
+  by the `fp`, `fpedge` and `fpseq` suites instead.

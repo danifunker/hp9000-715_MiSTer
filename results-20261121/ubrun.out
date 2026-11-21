@@ -1,0 +1,83 @@
+UnixBench 6.0.1-ubrun
+System: HP-UX B.10.20 U; 9000/715
+Programs: /tmp/ub/UnixBench/portable/hpux
+Scratch:  /tmp/ub/UnixBench/portable/hpux/tmp
+
+Dhrystone 2 using register variables    
+    pass  1:        97529.3 lps in 10.066 s
+    pass  2:        97723.2 lps in 10.046 s
+    pass  3:        97536.3 lps in 10.047 s
+Double-Precision Whetstone              
+    pass  1:           36.3 MWIPS in 9.914 s
+    pass  2:           36.3 MWIPS in 9.928 s
+    pass  3:           36.3 MWIPS in 9.928 s
+Execl Throughput                        
+    pass  1:           39.4 lps in 29.253 s
+    pass  2:           38.9 lps in 30.048 s
+    pass  3:           38.2 lps in 29.941 s
+File Copy 1024 bufsize 2000 maxblocks   
+    pass  1:          250.0 KBps in 30.100 s
+    pass  2:          253.0 KBps in 30.000 s
+    pass  3:          243.0 KBps in 30.800 s
+File Copy 256 bufsize 500 maxblocks     
+    pass  1:          208.0 KBps in 30.300 s
+    pass  2:          212.0 KBps in 30.300 s
+    pass  3:          209.0 KBps in 30.200 s
+File Copy 4096 bufsize 8000 maxblocks   
+    pass  1:          848.0 KBps in 30.200 s
+    pass  2:          840.0 KBps in 30.100 s
+    pass  3:          839.0 KBps in 30.300 s
+Pipe Throughput                         
+    pass  1:        12344.6 lps in 10.062 s
+    pass  2:        11616.1 lps in 10.048 s
+    pass  3:        11824.4 lps in 10.049 s
+Pipe-based Context Switching            
+    pass  1:         3663.4 lps in 10.075 s
+    pass  2:         4594.0 lps in 10.057 s
+    pass  3:         4732.9 lps in 10.059 s
+Process Creation                        
+    pass  1:           85.8 lps in 30.068 s
+    pass  2:           84.0 lps in 30.051 s
+    pass  3:           81.8 lps in 30.045 s
+Shell Scripts (1 concurrent)            
+    pass  1:           68.7 lpm in 60.269 s
+    pass  2:           68.9 lpm in 60.095 s
+    pass  3:           69.1 lpm in 60.795 s
+Shell Scripts (8 concurrent)            
+    pass  1:            9.0 lpm in 66.470 s
+    pass  2:            9.1 lpm in 65.578 s
+    pass  3:            9.1 lpm in 65.835 s
+System Call Overhead                    
+    pass  1:        21270.3 lps in 10.060 s
+    pass  2:        22215.8 lps in 10.049 s
+    pass  3:        22211.1 lps in 10.046 s
+
+Benchmark Run                                     Score Passes
+Dhrystone 2 using register variables            97629.7 lps   (2)
+Double-Precision Whetstone                         36.3 MWIPS (2)
+Execl Throughput                                   39.1 lps   (2)
+File Copy 1024 bufsize 2000 maxblocks             251.5 KBps  (2)
+File Copy 256 bufsize 500 maxblocks               210.5 KBps  (2)
+File Copy 4096 bufsize 8000 maxblocks             844.0 KBps  (2)
+Pipe Throughput                                 12081.7 lps   (2)
+Pipe-based Context Switching                     4662.9 lps   (2)
+Process Creation                                   84.9 lps   (2)
+Shell Scripts (1 concurrent)                       69.0 lpm   (2)
+Shell Scripts (8 concurrent)                        9.1 lpm   (2)
+System Call Overhead                            22213.5 lps   (2)
+
+System Benchmarks Index Values             BASELINE     RESULT    INDEX
+Dhrystone 2 using register variables       116700.0    97629.7      8.4
+Double-Precision Whetstone                     55.0       36.3      6.6
+Execl Throughput                               43.0       39.1      9.1
+File Copy 1024 bufsize 2000 maxblocks        3960.0      251.5      0.6
+File Copy 256 bufsize 500 maxblocks          1655.0      210.5      1.3
+File Copy 4096 bufsize 8000 maxblocks        5800.0      844.0      1.5
+Pipe Throughput                             12440.0    12081.7      9.7
+Pipe-based Context Switching                 4000.0     4662.9     11.7
+Process Creation                              126.0       84.9      6.7
+Shell Scripts (1 concurrent)                   42.4       69.0     16.3
+Shell Scripts (8 concurrent)                    6.0        9.1     15.2
+System Call Overhead                        15000.0    22213.5     14.8
+                                                               ========
+System Benchmarks Index Score                                       5.9

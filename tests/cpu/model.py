@@ -1104,7 +1104,7 @@ def predict_fpedge(group, v):
         if mn == "fcmp":
             st |= FPSR_C if r.cmp else 0                # the queue was empty: only C [ERS s.7.4.3]
             if not r.cmp:
-                fr6 = v["a"] if not sgl else (v["a"] << 32)   # fcpy fr4 -> fr6 ran
+                fr6 = v["a"] if not sgl else (v["a"] << 32 | v.get("lo", 0))   # fcpy fr4 -> fr6 ran (the whole register)
             notes.append("C = %d; fcpy %s" % (r.cmp, "nullified" if r.cmp else "executed"))
         elif r.value is not None:
             if r.single:

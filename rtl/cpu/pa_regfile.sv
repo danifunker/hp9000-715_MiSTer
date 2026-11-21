@@ -42,14 +42,17 @@ module pa_regfile (
     logic [31:0] grf [7];
     logic [31:0] shr [7];
     wire we1_eff = we1 && !(we0 && wa0 == wa1);
+    // (the indices as nets: Verilator 5.032 fails on a function call in the
+    // index of a non-blocking assignment's target)
+    wire [2:0] wi0 = ff_idx(wa0), wi1 = ff_idx(wa1);
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             for (int i = 0; i < 7; i++) begin grf[i] <= 32'd0; shr[i] <= 32'd0; end
         end else begin
             if (shr_restore) grf <= shr;
             else begin
-                if (we0 && is_ff(wa0)) grf[ff_idx(wa0)] <= wd0;
-                if (we1_eff && is_ff(wa1)) grf[ff_idx(wa1)] <= wd1;
+                if (we0 && is_ff(wa0)) grf[wi0] <= wd0;
+                if (we1_eff && is_ff(wa1)) grf[wi1] <= wd1;
             end
             if (shr_capture) shr <= grf;
         end
