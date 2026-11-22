@@ -45,16 +45,17 @@ runs HP's own boot ROM (PDC 1.6) and HP-UX. Licensed GPL-2.0-or-later.
   the core is somewhat slower than a real 715/64. Every clock meets the
   timing analysis.
 - At most 128 MB of memory (a real 715 takes 256 MB).
-- Disk access is slow: installing an operating system takes hours.
+- Disk access is slow (about 4 MB/s reading): installing an operating system
+  takes hours.
 - The floppy controller has no drive; audio recording is silent; no HIL,
   second serial port or EISA.
 - HP-UX 10.20's standard kernel has no driver for the built-in Ethernet;
   HP-UX 11i's has.
-- The network and the right time of day need the HP 9000 support in
-  Main_MiSTer, which is not in the official release yet: use the `MiSTer`
-  file from `release/`.
-- `HP9K715_20261018.rbf` in `release/` is the build before the current
-  one, with the slower CPU.
+- The network, the right time of day and fast disk writes need the HP 9000
+  support in Main_MiSTer, which is not in the official release yet: use the
+  `MiSTer` file from `release/`.
+- Older builds in `release/`: `HP9K715_20261121.rbf` (build 66, before the
+  faster disk access) and `HP9K715_20261018.rbf` (build 65, the slower CPU).
 
 ## Known issues
 
@@ -74,7 +75,7 @@ Copy the files from [`release/`](release/):
 
 | file | copy to |
 |---|---|
-| `HP9K715_20261121.rbf` | `/media/fat/_Unstable/` (or `_Computer/`) |
+| `HP9K715_20261122.rbf` | `/media/fat/_Unstable/` (or `_Computer/`) |
 | `boot0.rom` | `/media/fat/games/HP9K715/` |
 | `hp715.eep` | `/media/fat/games/HP9K715/` (optional, see below) |
 | `MiSTer` | `/media/fat/MiSTer`, replacing the one there (optional, see below) |
@@ -90,9 +91,10 @@ read:
 
 **MiSTer main binary.** Networking and the correct time of day need the
 HP 9000 support in the MiSTer main program. Until it is part of the official
-MiSTer release, use the `MiSTer` file from `release/`. With the stock one the
-core still runs, but there is no network and HP-UX's clock is off by your
-time-zone offset.
+MiSTer release, use the `MiSTer` file from `release/`. It also buffers the
+core's disk writes, which makes them about three times faster. With the stock
+one the core still runs, but there is no network, disk writes are slower and
+HP-UX's clock is off by your time-zone offset.
 
 **EEPROM.** The 715 keeps its firmware settings (boot path, console, monitor
 type, network address) in an EEPROM. The core has one built in, set up to

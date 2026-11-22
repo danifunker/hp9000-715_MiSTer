@@ -203,6 +203,44 @@ for PS/2, R06b).
 | +0xC000 | PCR, ERRLOG (0), VER (0), IORESET, AMR | storage; IORESET bits hold their units in reset; PCR bit 1 does nothing on a 715 (BOOT 7 item 13) | HW 4.1 |
 | +0xE000-0xFFFFF | unassigned | read 0, writes ignored | Lasi ERS app. A |
 
+**The SCSI targets' block port** (2026-11-21). `scsi_targets.sv` asks
+hps_io for at most 8 blocks (4 KB) at a time, one request outstanding, into
+one of two 4 KB banks. A READ asks for its next chunk as soon as the other
+bank is free, so the next 4 KB arrives from Main while the current one goes
+out on the bus; a WRITE takes its next chunk off the bus into one bank while
+Main stores the other. Before, it was one 2 KB buffer: the bus waited for
+every chunk's whole round trip to Main. The CD player's frames use the
+same port between the chunks. The scheme is the SGI Indy core's.
+`make -C verilator tb_scsi` runs random READ/WRITE commands on both disks
+against a model, with random delays on Main's side and CD audio playing.
+
+Main's write buffer (`support/hp9k/hp9k_disk.cpp`, written for the HP9K385)
+gathers writes into runs of up to 64 KB; without it every request is a
+synchronous write on the SD card. Its slot mask was `0x0` for the HP9K715 in
+Main (upstream too, 2026-11-21). The 715's disks are hps_io slots 0 and 2,
+so the mask is `0x5`. `release/MiSTer` is the `hp9k-family` branch with that
+one change.
+
+On the board (.92, HP-UX 10.20, 128 MB, 2026-11-21), build 66 against this
+target:
+
+| | build 66 | new target | + Main's write buffer |
+|---|---|---|---|
+| raw read 20 MB, 64 KB requests | 7.9 s | 5.4 s | 5.1 s |
+| raw read 10 MB, 8 KB requests | 4.3-4.6 s | 3.5-3.8 s | 3.5-3.8 s |
+| `cat /stand/vmunix` (7.4 MB, first read) | 2.5 s | 1.7 s | 1.7 s |
+| 10 MB to a file + `sync` | 64 s | 34.7 s | 10.2 s |
+| core load to telnet | 123 s | 118 s | 105-110 s |
+
+The ~33 s runs seen on build 67 (about 1 in 25 runs of 20 MB; HP-UX logs
+"First party detected bus hang" with a 53C710 dump, then resets the bus)
+were a lost interrupt, not the target: the debug build's ring
+(`scratch/stallwatch.py` on the board, 2026-11-22) shows the 53C710's
+`INT 1` after a READ(10)'s CDB raising its line in the cycle the CPU read
+IRR for a LAN interrupt; the read returned the LAN bit only and its clear
+removed the SCSI bit (the interrupt controller below, fixed). The faster
+target makes the window easier to hit. One boot read 6.7 s on every run.
+
 **Interrupt controller** (Lasi ERS 14.3; R06 4.1). Each unit drives a
 level; a rising edge sets its IPR bit (GSC numbering, bit 26 = 1 << 26:
 PS/2 26, FDC 20, external 21, audio 13, bus error 14, SCSI 9, LAN 8,
@@ -210,7 +248,11 @@ parallel 7, RS-232 5). IPR latches while masked. Every cycle the bits
 `IPR & IMR & ~IRR` are added to IRR, and if there are any LASI masters a
 write of IAR[4:0] to IAR[31:5] (power-up IAR = 0xFFFB_E003) -- unless ICR
 bit 8 (bus error) is set. A read of IRR returns it and, on the next cycle,
-clears IRR and the unmasked IPR bits (a new edge in that cycle survives). A
+clears in IRR and IPR the bits it returned -- only those: an edge in the
+read's own cycle reaches IRR after the read, stays, and its interrupt
+transaction is already on its way (clearing all of IRR lost such an edge:
+the 53C710's interrupt landing on the IRR read of a LAN interrupt hung
+HP-UX's SCSI for 30 s until its bus reset, 2026-11-22). A
 write to IPR clears it. ICR bit 1 remaps the external interrupt (bit 21)
 to TOC; the OSD's TOC button drives that line.
 
@@ -319,6 +361,10 @@ loads the same file through the same loader (`verilator/sim.v`).
 | 63 | 2026-10-18 | build 62's RTL, seed 1 | -- | -- | -- | -- | killed by the OOM killer mid-fit (the box ran out of memory with five agents' Verilator builds and a Pippin build alongside) |
 | 64 | 2026-10-18 | + the area plan's A5/A6/A9/A10/A11 (`4039e58`..`f084e88`; cd_audio's byte-written TOC put back: Quartus 17 crashed on it) | HDMI +0.136 ns, **core -1.479 ns** (the CPU's `e_fb_sel` -> branch target -> I-cache tag RAM address: placement) | 35,137 (84 %) | -- | -- | not loaded |
 | 65 | 2026-10-18 | + the fetch's early I-cache lookup decided from D alone (`6453380`, cpu-timing.md); seed 4 | **every clock met**: core +0.312, HDMI +0.396, pixel +1.622; hold +0.217 | 35,527 (85 %) | -- | -- | **released** (`release/HP9K715_20261018.rbf`). On the board from the MiSTer menu: the new OSD (Changes pending holds the setting until reset; the four pages), the boot ROM, HP-UX 11.11 at ID 5 to CDE and a desktop session (terminal, editor, menus, dialogs, workspaces, help) |
+| 66 | 2026-11-21 | the CPU/FPU speed work (`docs/design/cpu-timing.md` 10-15) | every clock met, core +0.635 ns | 34.6k | -- | -- | **released** (`release/HP9K715_20261121.rbf`) |
+| 67 | 2026-11-22 | + the SCSI target's read-ahead and write overlap (`rtl/scsi/scsi_targets.sv`, the block-port paragraph above) | setup: HDMI +0.398 ns, core +0.663 ns; hold +0.152 ns | 34,646 (83 %) | -- | -- | on the board: 20 MB raw read 5.2 s (build 66: about 4 MB/s); about 1 in 25 large reads took ~35 s -- the lost SCSI interrupt (the interrupt controller below) |
+| 67d | 2026-11-22 | build 67 with the recorder on (`HP9K715_DEBUG`) and LASI's interrupt registers in its uncached-access events | core -0.190 ns (a diagnostic build) | 35,956 (86 %) | -- | -- | on the board: `scratch/stallwatch.py` caught a stall (`scratch/stall1/`): the 53C710's `INT 1` raised its line in the cycle of an IRR read for a LAN interrupt; the read returned 0x100, its clear removed the SCSI bit, the next read returned 0 |
+| 68 | 2026-11-22 | + an IRR read clears only the bits it returned (`rtl/lasi/lasi.sv`) | setup: HDMI +0.166 ns, core +0.175 ns; hold +0.230 ns | 34,649 (83 %) | -- | -- | **released** (`release/HP9K715_20261122.rbf`, replacing build 67 under the same name). On the board: 60 of 60 20 MB raw reads 5.0-5.3 s, no SCSI reset; HP's ROM to `BOOT_ADMIN>` in romsim |
 | 57b | 2026-10-15 | build 57, the TCOE install again on a fresh 8 GB image (`hpux1111b.img`, ID 5; the wizard driven with `misterkvms-cli`) | | | | | **fileset 353/977 at 2 h 02 m after Finish vs build 53's 356**: the install is I/O-bound (the SCSI target / hps_io path, swinstall's disk traffic), not CPU-bound; `RESUME-20261015-dual-issue.md` has the measurements to make next. Abandoned at the user's request after the checkpoint |
 | 57 | 2026-10-15 | **the performance core** (`2d5e327`, `372bb69`; cpu-timing.md 5-8): D-cache misses complete in W (no replay), a D-predicted branch target looked up in the redirect cycle (from the F2 adder's register), the TLB operation request/tag registered, the FPU's store select from the decoded size; seed 4 | **core -0.009 ns** (one path, the next +0.01), HDMI +, pixel + | 36,434 (87 %) | -- | -- | **on the board** (the user's call: "try 57 as a test"): HP-UX 11.11 (the new TCOE install at ID 5, `hpux1111.img`) boots to `Console Login:` and the CDE login in about 7 minutes from the core load, the whole multi-user start-up (Apache, Tomcat, Samba, VxVM, SAM ...) with no fault. perf suite -17 % cycles over fit 15 (a missed load 33 -> 25 cycles, a taken loop branch 2 -> 1 bubble) |
 | 54-56, 58-60 | 2026-10-15 | fits of the same stream: 54 = fits 16-17 as is, core **-0.440** (the D adder into the I-cache address, the TLB chain); 55 = + the F2 adder, -0.036; 56 = + the registered TLB operation, -0.105 (the FP store -> load forward -> bypass -> ALU path); 58/59/60 = build 57's RTL at seeds 1/2/3: -0.357 / -0.357 / (see the next row) | | 36.2-36.6k | -- | -- | not loaded |
